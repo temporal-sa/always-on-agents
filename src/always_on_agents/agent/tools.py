@@ -20,6 +20,7 @@ from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.common import WorkflowIDConflictPolicy
 
+from ..config import Settings
 from ..domain import ResearchInput, ResearchOutcome, ToolCall, ToolResult
 from ..store import AppStore
 from .messages import approval_digest
@@ -31,12 +32,18 @@ RESEARCH_WAIT_SECONDS = 45
 
 class ToolExecutor:
     def __init__(
-        self, store: AppStore, temporal: Client | None, research_queue: str, scheduled_queue: str | None = None
+        self,
+        store: AppStore,
+        temporal: Client | None,
+        research_queue: str,
+        scheduled_queue: str | None = None,
+        settings: Settings | None = None,
     ) -> None:
         self._store = store
         self._temporal = temporal
         self._research_queue = research_queue
         self._scheduled_queue = scheduled_queue
+        self._settings = settings
 
     async def execute(self, call: ToolCall) -> ToolResult:
         # agent(constraint): a tool is a method named _tool_<name> plus its definition in
@@ -126,6 +133,81 @@ class ToolExecutor:
         return self._temporal, self._scheduled_queue
 
     # -- a Workflow implementing a long-running tool --------------------------
+
+    def _portfolio(self) -> tuple[Client, Settings]:
+        if self._temporal is None or self._settings is None:
+            raise ToolInputError("portfolio work is not available here")
+        return self._temporal, self._settings
+
+    async def _tool_check_portfolio(self, call: ToolCall) -> str:
+        from ..app import start_portfolio_check
+
+        temporal, settings = self._portfolio()
+        delay = call.input.get("delay_seconds", 0)
+        if isinstance(delay, bool) or not isinstance(delay, int) or not 0 <= delay <= MAX_DELAY_SECONDS:
+            raise ToolInputError(f"delay_seconds must be an integer between 0 and {MAX_DELAY_SECONDS}")
+        key = hashlib.sha256(f"{call.turn_id}/{call.tool_use_id}".encode()).hexdigest()[:20]
+        check_id = f"portfolio-check-{call.user_id}-{key}"
+        await start_portfolio_check(temporal, settings, call.user_id, check_id, delay=timedelta(seconds=delay))
+        return json.dumps(
+            {
+                "check_id": check_id,
+                "status": "submitted",
+                "starts_in_seconds": delay,
+                "delivery": "routine findings wait for the morning report; urgent alerts have a separate delivery job",
+            }
+        )
+
+    async def _tool_set_portfolio_schedule(self, call: ToolCall) -> str:
+        from ..app import ensure_pool
+        from ..scheduling import describe_portfolio_schedules, set_portfolio_schedules
+
+        temporal, settings = self._portfolio()
+        try:
+            await set_portfolio_schedules(
+                temporal,
+                call.user_id,
+                task_queue=settings.scheduled_queue,
+                pool_workflow_id=settings.pool_workflow_id,
+                at=str(call.input.get("time", "07:00")),
+                time_zone=str(call.input.get("time_zone") or "UTC"),
+            )
+        except ValueError as err:
+            raise ToolInputError(str(err)) from err
+        await ensure_pool(temporal, settings)
+        return json.dumps({"schedules": await describe_portfolio_schedules(temporal, call.user_id)})
+
+    async def _tool_get_portfolio(self, call: ToolCall) -> str:
+        from ..scheduling import describe_portfolio_schedules
+
+        temporal, _ = self._portfolio()
+        checks = await asyncio.to_thread(self._store.portfolio_checks, call.user_id, 5)
+        return json.dumps(
+            {
+                "source": await asyncio.to_thread(self._store.portfolio_source, call.user_id),
+                "checks": checks,
+                "schedules": await describe_portfolio_schedules(temporal, call.user_id),
+                "delivered_messages": (await asyncio.to_thread(self._store.outbox, call.user_id))[-10:],
+            }
+        )
+
+    async def _tool_send_portfolio_summary(self, call: ToolCall) -> str:
+        from ..app import start_portfolio_summary
+
+        temporal, settings = self._portfolio()
+        key = hashlib.sha256(f"{call.turn_id}/{call.tool_use_id}".encode()).hexdigest()[:20]
+        summary_id = f"portfolio-report-{call.user_id}-{key}"
+        await start_portfolio_summary(temporal, settings, call.user_id, summary_id)
+        return json.dumps(
+            {"summary_id": summary_id, "status": "submitted", "note": "no message is sent if there are no new findings"}
+        )
+
+    async def _tool_cancel_portfolio_schedule(self, call: ToolCall) -> str:
+        from ..scheduling import cancel_portfolio_schedules
+
+        temporal, _ = self._portfolio()
+        await cancel_portfolio_schedules(temporal, call.user_id)
+        return json.dumps({"cancelled": True, "note": "existing checks and delivery jobs keep running"})
 
     async def _tool_start_research(self, call: ToolCall) -> str:
         question = str(call.input.get("question", "")).strip()

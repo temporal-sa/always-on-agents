@@ -1,11 +1,11 @@
-"""Web frontend for the briefing assistant.
+"""Web frontend for the always-on portfolio and briefing assistant.
 
 A small FastAPI server over the same helpers the CLI uses (``app.py``), plus
 a static single-page UI. The server is stateless: everything it shows comes
 from Temporal (Workflow queries, Activity and Schedule descriptions) or the
 application's own store.
 
-The Briefings and Memory views are read-only. You act through the assistant
+The Portfolio, Briefings, and Memory views are read-only. You act through the assistant
 (a session Workflow), which schedules briefings and feeds memory itself;
 operator actions, such as retrying a stuck memory publication, live with the
 alerts in Operations.
@@ -151,7 +151,7 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
             holder["client"] = await connect()
         yield
 
-    api = FastAPI(title="Briefing assistant", lifespan=lifespan)
+    api = FastAPI(title="Always-on assistant", lifespan=lifespan)
 
     def tc() -> Client:
         assert holder["client"] is not None
@@ -181,6 +181,16 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
         }
 
     # -- briefings (read-only) -----------------------------------------------------
+
+    @api.get("/api/users/{user}/portfolio")
+    async def portfolio(user: str) -> dict[str, Any]:
+        user = _check_id(user, "user")
+        source, checks, schedules = await asyncio.gather(
+            asyncio.to_thread(store.portfolio_source, user),
+            asyncio.to_thread(store.portfolio_checks, user, 30),
+            scheduling.describe_portfolio_schedules(tc(), user),
+        )
+        return {"source": source, "checks": checks, "schedules": schedules}
 
     @api.get("/api/users/{user}/turns")
     async def turns(user: str) -> list[dict[str, Any]]:

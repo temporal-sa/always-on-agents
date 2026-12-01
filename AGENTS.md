@@ -1,7 +1,7 @@
 # AGENTS.md
 
 A Temporal reference implementation (Python 3.12, `temporalio` 1.36.1) of an
-always-on briefing agent that runs on Claude by default, or on Claude via
+always-on portfolio and briefing agent that runs on Claude by default, or on Claude via
 Amazon Bedrock or OpenAI models (`AGENT_MODEL_PROVIDER`). `README.md` maps each article
 section to the code. This file lists the rules an edit must keep.
 
@@ -56,7 +56,11 @@ node --check src/always_on_agents/web/static/app.js
 - **Keep the structure flat.** This is a reference implementation meant to be read top to bottom:
   - Extend the existing modules rather than adding layers, base classes or registries.
   - The UI has no build step and no framework.
-  - The Briefings and Memory views stay read-only: the user acts through the assistant.
+  - The Portfolio, Briefings, and Memory views stay read-only: the user acts through the assistant.
+  - Synthetic holdings and quotes are input fixtures, not a scripted model path.
+    Portfolio interpretation always calls the configured model.
+  - A finding is not a delivery. Portfolio delivery jobs run independently;
+    reports and alerts share the application's actual delivery ledger.
 
 ## Comment conventions
 

@@ -1,22 +1,32 @@
 # Always-on agents on Temporal
 
-> A runnable Temporal reference implementation, in Python, of an always-on AI agent: a briefing assistant that schedules work, runs agent turns durably, keeps long-term memory, manages sandbox workspaces, and asks a person for approval. It runs on Claude by default, or on Claude through Amazon Bedrock, or on OpenAI models. It is built with the Temporal Python SDK (`temporalio` 1.36.1), Python 3.12, the Anthropic Python SDK, and the OpenAI Python SDK.
+> A runnable Temporal reference implementation, in Python, of the article's always-on portfolio assistant: hourly checks, saved findings, morning reports, and independent urgent alerts. It runs analysis code in restored workspaces, remembers user preferences, and keeps approvals with the conversation. Holdings, quotes, compute, and email use local example adapters; model interpretation always uses the configured real provider. A separate briefing example compares whole-turn and per-call recovery boundaries.
 
 Each entry below names one durable-execution pattern, the Temporal API that implements it, and the file that shows it. The code comments explain the reasoning. Lines tagged `agent(invariant|trade-off|constraint)` state rules that must hold when the code changes.
 
 ## Scheduling
 
+- [scheduling.py: set_portfolio_schedules](src/always_on_agents/scheduling.py): Independent hourly-check and local-time morning-report Schedules. Both use SKIP overlap, with five-minute and six-hour catch-up windows respectively. Chat tools can set, inspect, or cancel both.
+- [app.py: start_portfolio_check](src/always_on_agents/app.py): A check now or with a delayed Workflow start. Stable caller IDs return the existing run. Multi-step recovery is the reason to use a Workflow here; the Standalone Activity helper remains the smaller alternative.
 - [scheduling.py: schedule_briefing](src/always_on_agents/scheduling.py): Runs work now or later through one path. `Client.start_activity` starts a Standalone Activity, with `start_delay` holding it until it is due, so the application needs no timer table or poller. `ActivityIDReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY` stops a second submission of the same briefing.
 - [scheduling.py: set_weekly_briefing_schedule](src/always_on_agents/scheduling.py): A recurring Temporal Schedule. It uses a `ScheduleCalendarSpec` with a `comment` and an IANA time zone, and `ScheduleOverlapPolicy.SKIP`. It is created with `create_schedule` and moved with `ScheduleHandle.update`.
 - [workflows/session.py: SessionWorkflow._set_timer](src/always_on_agents/workflows/session.py): The agent's own timer tool. It submits a delayed Standalone Activity that later signals the session Workflow.
 
 ## Agent loop and recovery
 
+- [workflows/portfolio.py: PortfolioCheckWorkflow](src/always_on_agents/workflows/portfolio.py): Fixed code steps around a recorded model Activity. Claim an exclusive workspace, restore, pin input, calculate, interpret, save a finding, snapshot, release. Cleanup also runs on analysis failure.
+- [activities/portfolio.py](src/always_on_agents/activities/portfolio.py): Input preparation, real-model structured findings, idempotent persistence, and delivery. [agent/portfolio.py](src/always_on_agents/agent/portfolio.py) contains synthetic inputs, calculations, the prompt, and schema.
 - [activities/agent.py: run_briefing_turn](src/always_on_agents/activities/agent.py): Coarse integration. One Activity wraps a whole agent turn, so a retry repeats every model and tool call. Heartbeats run in the background.
 - [workflows/agent_loop.py: WorkflowAgentLoop](src/always_on_agents/workflows/agent_loop.py): Fine-grained integration. Workflow code runs the loop, and each model call and tool call is its own Activity, so replay reuses results that were already recorded.
 - [workflows/briefing.py: ResearchWorkflow](src/always_on_agents/workflows/briefing.py): A Workflow implementing a long-running tool. It returns a job ID at once, and `WorkflowIDConflictPolicy.USE_EXISTING` makes a retried call return the same job.
 - [llm.py](src/always_on_agents/llm.py): Model clients for the Claude API and Amazon Bedrock (`AsyncAnthropicBedrockMantle`), selected by `AGENT_MODEL_PROVIDER`. Each uses `max_retries=0`, so Temporal owns retries. Errors become retryable or non-retryable `ApplicationError`, and a rate limit sets `next_retry_delay` from the `retry-after` header.
 - [llm_openai.py](src/always_on_agents/llm_openai.py): OpenAI models through the Responses API, with `store=False`. The adapter translates the Claude-format conversation kept in Workflow state to and from Responses API items, and carries encrypted reasoning items between calls.
+
+## Delivery independently of analysis
+
+- [workflows/portfolio.py: PortfolioDeliveryWorkflow](src/always_on_agents/workflows/portfolio.py): An independent child with ABANDON parent-close policy. Provider retries continue after the check or report Workflow completes. No analysis reruns on delivery failure.
+- [workflows/portfolio.py: PortfolioSummaryWorkflow](src/always_on_agents/workflows/portfolio.py): Pins a batch of saved findings and hands off report delivery, without another model call.
+- [store.py: deliver_portfolio](src/always_on_agents/store.py): Destination-side deduplication in the local provider, actual-delivery context for morning reports, and late-alert suppression. Repeated checks of one feed snapshot share a notification ID.
 
 ## Memory consolidation
 

@@ -69,7 +69,7 @@ class WorkspacePoolWorkflow:
     def __init__(self, request: PoolInput) -> None:
         self._config = request.config
         self._state = request.state or PoolState()
-        self._claim_queue: list[str] = []  # workspace ids waiting for a VM, FIFO
+        self._claim_queue: list[str | ClaimRequest] = []  # FIFO; strings are the pre-portfolio format
         self._wake = False
         self._ticks = 0
 
@@ -78,6 +78,37 @@ class WorkspacePoolWorkflow:
     @workflow.update
     async def claim(self, request: ClaimRequest) -> str:
         """Hand a ready VM to a workspace, waiting in line if none is ready."""
+        if not workflow.patched("exclusive-workspace-owners"):
+            return await self._claim_legacy(request)
+
+        def owned() -> VmRecord | None:
+            vm = self._owned_by(request.workspace_id)
+            return vm if vm and vm.owner_workflow_id == request.owner_workflow_id else None
+
+        if (existing := owned()) is not None:
+            return existing.vm_id
+        if request not in self._claim_queue:
+            self._claim_queue.append(request)
+        self._wake = True
+        await workflow.wait_condition(
+            lambda: owned() is not None
+            or (
+                bool(self._claim_queue)
+                and self._claim_queue[0] == request
+                and self._owned_by(request.workspace_id) is None
+                and bool(self._ready())
+            )
+        )
+        if (existing := owned()) is not None:
+            return existing.vm_id
+        self._claim_queue.pop(0)
+        vm = self._ready()[0]
+        vm.status, vm.owner_workspace, vm.owner_workflow_id = "claimed", request.workspace_id, request.owner_workflow_id
+        self._wake = True
+        return vm.vm_id
+
+    async def _claim_legacy(self, request: ClaimRequest) -> str:
+        """Replay claims recorded before distinct checks could share a workspace."""
         existing = self._owned_by(request.workspace_id)
         if existing:
             return existing.vm_id  # idempotent: this workspace already holds one
@@ -98,7 +129,11 @@ class WorkspacePoolWorkflow:
         # agent(invariant): only the current owner can release. A late release from an old
         # lease must not free a VM that another workspace now holds.
         vm = self._state.vms.get(request.vm_id)
-        if vm and vm.owner_workspace == request.workspace_id:
+        if (
+            vm
+            and vm.owner_workspace == request.workspace_id
+            and (not request.owner_workflow_id or vm.owner_workflow_id == request.owner_workflow_id)
+        ):
             vm.status = "releasing"
             self._wake = True
 

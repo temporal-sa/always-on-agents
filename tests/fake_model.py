@@ -95,8 +95,25 @@ class FakeModel:
             "session": self._session,
             "research": self._research,
             "memory": self._memory,
+            "portfolio": self._portfolio,
         }[request.purpose]
         return handler(request.messages)
+
+    def _portfolio(self, messages: list[dict[str, Any]]) -> ModelResponse:
+        context = json.loads(messages[0]["content"])
+        positions = context["analysis"]["positions"]
+        worst = max(positions, key=lambda p: abs(p["move_percent"]))
+        urgent = abs(worst["move_percent"]) >= 5
+        return _text(
+            json.dumps(
+                {
+                    "headline": f"{worst['symbol']} moved {worst['move_percent']}%",
+                    "summary": f"Synthetic portfolio value: {context['analysis']['total_value']}. Review {worst['symbol']}.",
+                    "urgency": "urgent" if urgent else "routine",
+                    "symbols": [worst["symbol"]],
+                }
+            )
+        )
 
     def _briefing(self, messages: list[dict[str, Any]]) -> ModelResponse:
         h = _History(messages)
@@ -126,6 +143,30 @@ class FakeModel:
         start, text, joined = _turn_start(messages)
         h = _History(messages, start)
         also = f" Also noted: {' '.join(joined)}" if joined else ""
+
+        if "portfolio" in text.lower():
+            lower = text.lower()
+            name = (
+                "cancel_portfolio_schedule"
+                if "cancel" in lower
+                else "set_portfolio_schedule"
+                if "every hour" in lower
+                else "send_portfolio_summary"
+                if "summary" in lower
+                else "get_portfolio"
+                if "show" in lower
+                else "check_portfolio"
+            )
+            args = (
+                {"time": "07:00", "time_zone": "America/Los_Angeles"}
+                if name == "set_portfolio_schedule"
+                else {"delay_seconds": 0}
+                if name == "check_portfolio"
+                else {}
+            )
+            if not h.called(name):
+                return _tool_calls(messages, [(name, args)])
+            return _text("Portfolio request submitted." + also)
 
         # A timer fired: do what the note says.
         if text.startswith("[Automated wake-up]"):

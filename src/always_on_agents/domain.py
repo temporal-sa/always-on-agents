@@ -24,7 +24,7 @@ from typing import Any
 
 @dataclass
 class ModelRequest:
-    purpose: str  # "briefing" | "session" | "research" | "memory"
+    purpose: str  # "briefing" | "session" | "research" | "memory" | "portfolio"
     system: str
     messages: list[dict[str, Any]]
     tools: list[dict[str, Any]] = field(default_factory=list)
@@ -233,12 +233,14 @@ class PoolStatus:
 class ClaimRequest:
     workspace_id: str
     owner_workflow_id: str
+    pool_workflow_id: str = ""
 
 
 @dataclass
 class ReleaseRequest:
     workspace_id: str
     vm_id: str
+    owner_workflow_id: str = ""
 
 
 @dataclass
@@ -400,3 +402,43 @@ class SessionStatus:
     last_seq: int
     closed: bool
     pending_timers: list[PendingTimer] = field(default_factory=list)
+
+
+# Portfolio work and notification delivery have independent lifetimes.
+@dataclass
+class PortfolioCheckInput:
+    user_id: str
+    pool_workflow_id: str = "workspace-pool"
+
+
+@dataclass
+class PortfolioWork:
+    check_id: str
+    user_id: str
+    vm_id: str
+
+
+@dataclass
+class PortfolioFindingInput:
+    work: PortfolioWork
+    model_output: str
+
+
+@dataclass
+class PortfolioCheckOutcome:
+    check_id: str
+    urgency: str
+    delivery_workflow_id: str = ""
+
+
+@dataclass
+class PortfolioSummaryInput:
+    user_id: str
+
+
+@dataclass
+class PortfolioDeliveryInput:
+    user_id: str
+    kind: str  # "alert" or "summary"
+    reference_id: str
+    message_id: str

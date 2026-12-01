@@ -1,7 +1,7 @@
 [project]
 name = "always-on-agents"
 version = "0.1.0"
-description = "Temporal reference implementation for 'The durable execution behind always-on agents': a briefing assistant that schedules, runs, remembers, and cleans up after itself."
+description = "Companion to 'The Durable Execution behind always-on agents': hourly portfolio checks, morning reports, independent alerts, workspaces, memory, and approvals."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

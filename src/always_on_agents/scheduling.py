@@ -22,7 +22,7 @@ the due time, and the job still runs once).
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -43,9 +43,10 @@ from temporalio.exceptions import ActivityAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
 from .activities.agent import AgentActivities
-from .domain import BriefingTurnInput, ConsolidationInput, WakeUp
+from .domain import BriefingTurnInput, ConsolidationInput, PortfolioCheckInput, PortfolioSummaryInput, WakeUp
 from .workflows.briefing import BriefingTurnWorkflow
 from .workflows.memory import MemoryConsolidationWorkflow
+from .workflows.portfolio import PortfolioCheckWorkflow, PortfolioSummaryWorkflow
 
 run_briefing_turn = AgentActivities.run_briefing_turn
 wake_session = AgentActivities.wake_session
@@ -90,8 +91,11 @@ async def schedule_briefing_at(
     client: Client, user_id: str, due_at: datetime, *, task_queue: str = "agent-scheduled"
 ) -> bool:
     """Schedule for a wall-clock time (for example, next Monday 07:00)."""
-    delay = max(timedelta(0), due_at - datetime.now(due_at.tzinfo))
-    return await schedule_briefing(client, user_id, due_at.isoformat(timespec="minutes"), delay, task_queue=task_queue)
+    if due_at.tzinfo is None or due_at.utcoffset() is None:
+        raise ValueError("due_at must include a timezone")
+    due_at = due_at.astimezone(UTC)
+    delay = max(timedelta(0), due_at - datetime.now(UTC))
+    return await schedule_briefing(client, user_id, due_at.isoformat(), delay, task_queue=task_queue)
 
 
 async def schedule_wakeup(client: Client, wake: WakeUp, delay: timedelta, *, task_queue: str) -> bool:
@@ -251,3 +255,95 @@ async def ensure_nightly_memory_schedule(
     except ScheduleAlreadyRunningError:
         pass
     return schedule_id
+
+
+async def set_portfolio_schedules(
+    client: Client,
+    user_id: str,
+    *,
+    task_queue: str,
+    pool_workflow_id: str,
+    at: str = "07:00",
+    time_zone: str = "UTC",
+) -> list[str]:
+    """Independent hourly checks and a local-time morning report, both with SKIP overlap.
+
+    Missed checks older than five minutes are obsolete; a morning report can
+    catch up for six hours. These are application policies, not Temporal defaults.
+    Two stable Schedule IDs make retrying a partially completed setup safe.
+    """
+    match = TIME_OF_DAY.fullmatch(at.strip())
+    if not match:
+        raise ValueError("time must be 24-hour HH:MM, for example 07:30")
+    try:
+        ZoneInfo(time_zone)
+    except (ZoneInfoNotFoundError, ValueError) as err:
+        raise ValueError(f"unknown time zone {time_zone!r}") from err
+    hour, minute = map(int, match.groups())
+    entries = [
+        (
+            "check",
+            PortfolioCheckWorkflow.run,
+            PortfolioCheckInput(user_id, pool_workflow_id),
+            ScheduleCalendarSpec(minute=[ScheduleRange(0)], hour=[ScheduleRange(0, 23)], comment="Hourly at :00"),
+            timedelta(minutes=5),
+        ),
+        (
+            "morning",
+            PortfolioSummaryWorkflow.run,
+            PortfolioSummaryInput(user_id),
+            ScheduleCalendarSpec(
+                hour=[ScheduleRange(hour)], minute=[ScheduleRange(minute)], comment=f"Daily at {hour:02d}:{minute:02d}"
+            ),
+            timedelta(hours=6),
+        ),
+    ]
+    ids = []
+    for kind, run, request, calendar, catchup in entries:
+        schedule_id = f"portfolio-{kind}-{user_id}"
+        schedule = Schedule(
+            action=ScheduleActionStartWorkflow(run, request, id=f"{schedule_id}-run", task_queue=task_queue),
+            spec=ScheduleSpec(calendars=[calendar], time_zone_name=time_zone),
+            policy=SchedulePolicy(overlap=ScheduleOverlapPolicy.SKIP, catchup_window=catchup),
+        )
+        try:
+            await client.create_schedule(schedule_id, schedule)
+        except ScheduleAlreadyRunningError:
+            await client.get_schedule_handle(schedule_id).update(
+                lambda _, schedule=schedule: ScheduleUpdate(schedule=schedule)
+            )
+        ids.append(schedule_id)
+    return ids
+
+
+async def describe_portfolio_schedules(client: Client, user_id: str) -> list[dict[str, Any]]:
+    found = []
+    for kind in ("check", "morning"):
+        try:
+            desc = await client.get_schedule_handle(f"portfolio-{kind}-{user_id}").describe()
+        except RPCError as err:
+            if err.status == RPCStatusCode.NOT_FOUND:
+                continue
+            raise
+        found.append(
+            {
+                "schedule_id": desc.id,
+                "kind": kind,
+                "when": "; ".join(c.comment for c in desc.schedule.spec.calendars if c.comment),
+                "time_zone": desc.schedule.spec.time_zone_name or "UTC",
+                "next_runs": [t.isoformat() for t in desc.info.next_action_times[:3]],
+                "overlap": desc.schedule.policy.overlap.name,
+                "catchup_seconds": desc.schedule.policy.catchup_window.total_seconds(),
+                "paused": desc.schedule.state.paused,
+            }
+        )
+    return found
+
+
+async def cancel_portfolio_schedules(client: Client, user_id: str) -> None:
+    for kind in ("check", "morning"):
+        try:
+            await client.get_schedule_handle(f"portfolio-{kind}-{user_id}").delete()
+        except RPCError as err:
+            if err.status != RPCStatusCode.NOT_FOUND:
+                raise

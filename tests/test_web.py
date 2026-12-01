@@ -46,7 +46,7 @@ def _sse(text: str) -> list[tuple[str | None, str, dict]]:
 
 async def test_page_and_config(http):
     page = await http.get("/")
-    assert page.status_code == 200 and "Briefing Assistant" in page.text
+    assert page.status_code == 200 and "Always-on Assistant" in page.text
     config = await _json(http, "GET", "/api/config")
     assert (config["model_provider"], config["model"]) == ("anthropic", "claude-opus-5-5")
 
@@ -78,6 +78,7 @@ async def test_briefings_view(http, client, settings, store):
 
 async def test_weekly_schedule_view(http, client, settings):
     assert (await _json(http, "GET", "/api/users/web-bob/weekly"))["exists"] is False
+
     await scheduling.set_weekly_briefing_schedule(
         client, "web-bob", task_queue=settings.scheduled_queue, day="tue", at="06:45", time_zone="Europe/Berlin"
     )
@@ -86,6 +87,42 @@ async def test_weekly_schedule_view(http, client, settings):
     assert len(weekly["next_runs"]) == 3
     await scheduling.cancel_weekly_briefing_schedule(client, "web-bob")
     assert (await _json(http, "GET", "/api/users/web-bob/weekly"))["exists"] is False
+
+
+async def test_portfolio_chat_and_read_only_view(http, store):
+    user, session = "web-portfolio", "web-portfolio-session"
+    await _json(http, "POST", "/api/sessions", json={"user": user, "session_id": session})
+
+    async def ask(text, mid):
+        await _json(http, "POST", f"/api/sessions/{session}/messages", json={"text": text, "client_message_id": mid})
+
+        async def idle():
+            return not (await _json(http, "GET", f"/api/sessions/{session}/status"))["turn_running"]
+
+        await eventually(idle)
+
+    await ask("Check my portfolio now", "p1")
+
+    async def saved():
+        view = await _json(http, "GET", f"/api/users/{user}/portfolio")
+        return view if view["checks"] and view["checks"][0]["finding"] else None
+
+    view = await eventually(saved)
+    assert view["source"]["synthetic"] and view["checks"][0]["finding"]["urgency"] == "routine"
+    assert store.outbox(user) == []
+    await ask("Check my portfolio every hour", "p2")
+    assert len((await _json(http, "GET", f"/api/users/{user}/portfolio"))["schedules"]) == 2
+    await ask("Send my portfolio summary now", "p3")
+
+    async def delivered():
+        return store.outbox(user)
+
+    assert "Since the last report" in (await eventually(delivered))[0]["body"]
+    await ask("Show my portfolio", "p4")
+    await ask("Cancel my portfolio schedule", "p5")
+    assert (await _json(http, "GET", f"/api/users/{user}/portfolio"))["schedules"] == []
+    assert (await http.post(f"/api/users/{user}/portfolio", json={})).status_code == 405
+    await _json(http, "POST", f"/api/sessions/{session}/close")
 
 
 async def test_briefings_and_memory_are_read_only(http):

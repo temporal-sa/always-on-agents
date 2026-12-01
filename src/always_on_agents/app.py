@@ -19,7 +19,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 from temporalio.client import Client, WorkflowHandle
-from temporalio.common import WorkflowIDConflictPolicy
+from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from .config import Settings
@@ -31,6 +31,9 @@ from .domain import (
     MessageAccepted,
     PoolConfig,
     PoolInput,
+    PortfolioCheckInput,
+    PortfolioCheckOutcome,
+    PortfolioSummaryInput,
     SendMessageInput,
     SessionEvent,
     SessionInput,
@@ -40,6 +43,7 @@ from .domain import (
 from .store import AppStore
 from .workflows.briefing import BriefingTurnWorkflow
 from .workflows.memory import MemoryConsolidationWorkflow, consolidation_workflow_id
+from .workflows.portfolio import PortfolioCheckWorkflow, PortfolioSummaryWorkflow
 from .workflows.session import SessionWorkflow
 from .workflows.workspace import WorkspaceLeaseWorkflow, WorkspacePoolWorkflow, lease_workflow_id
 
@@ -58,6 +62,38 @@ async def start_turn(
 
 
 # -- memory --------------------------------------------------------------------
+
+
+async def start_portfolio_check(
+    client: Client, settings: Settings, user_id: str, check_id: str, *, delay: timedelta = timedelta(0)
+) -> WorkflowHandle[PortfolioCheckWorkflow, PortfolioCheckOutcome]:
+    await ensure_pool(client, settings)
+    try:
+        return await client.start_workflow(
+            PortfolioCheckWorkflow.run,
+            PortfolioCheckInput(user_id, settings.pool_workflow_id),
+            id=check_id,
+            task_queue=settings.scheduled_queue,
+            start_delay=delay,
+            id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
+            id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+        )
+    except WorkflowAlreadyStartedError:
+        return client.get_workflow_handle(check_id, result_type=PortfolioCheckOutcome)
+
+
+async def start_portfolio_summary(client: Client, settings: Settings, user_id: str, summary_id: str) -> WorkflowHandle:
+    try:
+        return await client.start_workflow(
+            PortfolioSummaryWorkflow.run,
+            PortfolioSummaryInput(user_id),
+            id=summary_id,
+            task_queue=settings.scheduled_queue,
+            id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
+            id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+        )
+    except WorkflowAlreadyStartedError:
+        return client.get_workflow_handle(summary_id, result_type=str)
 
 
 async def record_interaction(

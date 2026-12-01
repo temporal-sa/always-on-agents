@@ -12,6 +12,7 @@ import json
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from temporalio.client import Client
@@ -45,9 +46,11 @@ def show(value: Any) -> None:
 async def cmd_schedule(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
     if a.at:
         due_at = datetime.fromisoformat(a.at)
-        due_at = due_at if due_at.tzinfo else due_at.replace(tzinfo=UTC)
+        if due_at.tzinfo is None or due_at.utcoffset() is None:
+            raise ValueError("--at must include a timezone, for example +00:00")
+        due_at = due_at.astimezone(UTC)
         ok = await scheduling.schedule_briefing_at(c, a.user, due_at, task_queue=s.scheduled_queue)
-        activity_id = f"briefing-{a.user}-{due_at.isoformat(timespec='minutes')}"
+        activity_id = f"briefing-{a.user}-{due_at.isoformat()}"
     else:
         delay = a.delay or timedelta(0)
         due = a.due or (datetime.now(UTC) + delay).strftime("%Y-%m-%dT%H%M%S")
@@ -76,6 +79,46 @@ async def cmd_turn(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) 
     handle = await app.start_turn(c, s, a.user, turn_id, deliver=not a.no_deliver)
     print(f"started {turn_id}; waiting for the result (Ctrl-C does not stop the turn)")
     show(await handle.result())
+
+
+async def cmd_portfolio(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+    if a.action == "feed":
+        from .agent.portfolio import example_snapshot
+
+        snapshot = json.loads(Path(a.file).read_text()) if a.file else example_snapshot(a.scenario)
+        st.set_portfolio_source(a.user, snapshot)
+        show(snapshot)
+    elif a.action == "check":
+        check_id = a.id or f"portfolio-check-{a.user}-{uuid.uuid4().hex[:12]}"
+        if a.delay.total_seconds() < 0:
+            raise ValueError("start delay must be nonnegative")
+        handle = await app.start_portfolio_check(c, s, a.user, check_id, delay=a.delay)
+        show({"check_id": handle.id, "status": "submitted", "starts_in_seconds": a.delay.total_seconds()})
+        if a.wait:
+            show(await handle.result())
+    elif a.action == "report":
+        summary_id = a.id or f"portfolio-report-{a.user}-{uuid.uuid4().hex[:12]}"
+        handle = await app.start_portfolio_summary(c, s, a.user, summary_id)
+        show({"summary_id": handle.id, "status": "submitted"})
+        if a.wait:
+            show({"delivery_workflow_id": await handle.result()})
+    elif a.action == "schedule":
+        await scheduling.set_portfolio_schedules(
+            c, a.user, task_queue=s.scheduled_queue, pool_workflow_id=s.pool_workflow_id, at=a.at, time_zone=a.tz
+        )
+        await app.ensure_pool(c, s)
+        show(await scheduling.describe_portfolio_schedules(c, a.user))
+    elif a.action == "cancel":
+        await scheduling.cancel_portfolio_schedules(c, a.user)
+        show({"cancelled": True, "existing_work_continues": True})
+    else:
+        show(
+            {
+                "source": st.portfolio_source(a.user),
+                "checks": st.portfolio_checks(a.user),
+                "schedules": await scheduling.describe_portfolio_schedules(c, a.user),
+            }
+        )
 
 
 async def cmd_weekly(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
@@ -239,13 +282,29 @@ async def cmd_alerts(c: Client, s: Settings, st: AppStore, a: argparse.Namespace
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="agent", description="Briefing assistant: Temporal reference implementation")
+    p = argparse.ArgumentParser(prog="agent", description="Always-on portfolio and briefing assistant on Temporal")
     sub = p.add_subparsers(dest="command", required=True)
 
     def cmd(name: str, fn: Any, help: str) -> argparse.ArgumentParser:
         sp = sub.add_parser(name, help=help, description=help)
         sp.set_defaults(fn=fn)
         return sp
+
+    sp = cmd(
+        "portfolio",
+        cmd_portfolio,
+        "The article example: hourly checks, saved findings, morning reports, independent urgent alerts.",
+    )
+    sp.add_argument("action", choices=["check", "report", "schedule", "cancel", "status", "feed"])
+    sp.add_argument("user")
+    sp.add_argument("--id", help="stable check/report ID; reuse it when retrying a submission")
+    sp.add_argument("--in", dest="delay", type=duration, default=timedelta(0), help="check start delay, e.g. 30s")
+    sp.add_argument("--wait", action="store_true", help="wait for analysis/handoff, not notification delivery")
+    sp.add_argument("--at", default="07:00", help="daily report time, HH:MM")
+    sp.add_argument("--tz", default="UTC", help="IANA time zone for schedules")
+    source = sp.add_mutually_exclusive_group()
+    source.add_argument("--scenario", choices=["routine", "urgent"], default="routine", help="feed: synthetic dataset")
+    source.add_argument("--file", help="feed: import a JSON snapshot instead")
 
     sp = cmd("schedule", cmd_schedule, "Submit a briefing turn as a Standalone Activity, now or after a delay.")
     sp.add_argument("user")
