@@ -71,6 +71,17 @@ CREATE TABLE IF NOT EXISTS snapshots (
     snapshot_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, vm_id TEXT NOT NULL,
     files INTEGER NOT NULL, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS portfolio_sources (
+    user_id TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS portfolio_checks (
+    check_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, context_json TEXT NOT NULL,
+    finding_json TEXT, summary_id TEXT, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS portfolio_summaries (
+    summary_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, check_ids_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -370,6 +381,153 @@ class AppStore:
             sql, args = sql + " WHERE user_id = ?", [user_id]
         with self._conn() as conn:
             return [dict(r) for r in conn.execute(sql + " ORDER BY created_at", args)]
+
+    # -- portfolio findings and notification ledger ------------------------
+
+    def set_portfolio_source(self, user_id: str, snapshot: dict[str, Any]) -> None:
+        from .agent.portfolio import calculate
+
+        calculate(snapshot)
+        with self._tx() as conn:
+            conn.execute("INSERT OR REPLACE INTO portfolio_sources VALUES (?, ?)", (user_id, json.dumps(snapshot)))
+
+    def portfolio_source(self, user_id: str) -> dict[str, Any]:
+        from .agent.portfolio import example_snapshot
+
+        with self._conn() as conn:
+            row = conn.execute("SELECT snapshot_json FROM portfolio_sources WHERE user_id = ?", (user_id,)).fetchone()
+        return json.loads(row[0]) if row else example_snapshot()
+
+    def portfolio_checks(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM portfolio_checks WHERE user_id = ? ORDER BY created_at DESC, check_id DESC LIMIT ?",
+                (user_id, limit),
+            )
+            return [self._portfolio_row(r) for r in rows]
+
+    @staticmethod
+    def _portfolio_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["context"] = json.loads(item.pop("context_json"))
+        item["finding"] = json.loads(item.pop("finding_json") or "null")
+        return item
+
+    def pin_portfolio_check(self, check_id: str, user_id: str, context: dict[str, Any]) -> dict[str, Any]:
+        """Freeze feed data, memory, and notification context before inference."""
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO portfolio_checks (check_id, user_id, context_json, created_at) VALUES (?, ?, ?, ?)",
+                (check_id, user_id, json.dumps(context), now_iso()),
+            )
+            row = conn.execute("SELECT * FROM portfolio_checks WHERE check_id = ?", (check_id,)).fetchone()
+            if row["user_id"] != user_id:
+                raise ValueError("check belongs to another user")
+            return self._portfolio_row(row)
+
+    def save_portfolio_finding(self, check_id: str, finding: dict[str, Any]) -> dict[str, Any]:
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE portfolio_checks SET finding_json = ? WHERE check_id = ? AND finding_json IS NULL",
+                (json.dumps(finding), check_id),
+            )
+            row = conn.execute("SELECT * FROM portfolio_checks WHERE check_id = ?", (check_id,)).fetchone()
+            if row is None:
+                raise ValueError("unknown portfolio check")
+            return self._portfolio_row(row)
+
+    def prepare_portfolio_summary(self, summary_id: str, user_id: str) -> list[str]:
+        """Pin a fixed batch once; coverage is committed only with actual delivery."""
+        with self._tx() as conn:
+            prior = conn.execute("SELECT * FROM portfolio_summaries WHERE summary_id = ?", (summary_id,)).fetchone()
+            if prior:
+                if prior["user_id"] != user_id:
+                    raise ValueError("summary belongs to another user")
+                return json.loads(prior["check_ids_json"])
+            ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT check_id FROM portfolio_checks WHERE user_id = ? AND finding_json IS NOT NULL"
+                    " AND summary_id IS NULL ORDER BY created_at, check_id LIMIT 100",
+                    (user_id,),
+                )
+            ]
+            conn.execute(
+                "INSERT INTO portfolio_summaries VALUES (?, ?, ?, ?)", (summary_id, user_id, json.dumps(ids), now_iso())
+            )
+            return ids
+
+    def deliver_portfolio(self, user_id: str, kind: str, reference_id: str, message_id: str) -> bool:
+        """The local delivery provider: deduplicate and record coverage atomically.
+
+        A real provider must accept the same message_id as its idempotency key.
+        A morning report describes what was *actually delivered*, even if an
+        alert was still retrying when the report was prepared.
+        """
+        from .agent.portfolio import alert_message_id, snapshot_key
+
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM outbox WHERE message_id = ?", (message_id,)).fetchone():
+                return False
+            if kind == "alert":
+                row = conn.execute(
+                    "SELECT * FROM portfolio_checks WHERE check_id = ? AND user_id = ?", (reference_id, user_id)
+                ).fetchone()
+                if row is None or row["finding_json"] is None:
+                    raise ValueError("unknown finding")
+                check = self._portfolio_row(row)
+                if message_id != alert_message_id(user_id, check["context"]["snapshot"]):
+                    raise ValueError("alert message id does not match its feed event")
+                # An alert delayed past a morning report should not announce the
+                # same finding again. Look across checks of this same snapshot.
+                covered = conn.execute(
+                    "SELECT c.context_json FROM portfolio_checks c JOIN outbox o"
+                    " ON o.message_id = 'portfolio-summary-' || c.summary_id WHERE c.user_id = ?",
+                    (user_id,),
+                )
+                key = snapshot_key(check["context"]["snapshot"])
+                if any(snapshot_key(json.loads(r[0])["snapshot"]) == key for r in covered):
+                    return False
+                body = f"Portfolio alert\n\n{check['finding']['headline']}\n\n{check['finding']['summary']}"
+            elif kind == "summary":
+                batch = conn.execute(
+                    "SELECT * FROM portfolio_summaries WHERE summary_id = ? AND user_id = ?", (reference_id, user_id)
+                ).fetchone()
+                if batch is None or message_id != f"portfolio-summary-{reference_id}":
+                    raise ValueError("unknown summary or message id")
+                parts, seen, covered_ids = ["# Morning portfolio report"], set(), []
+                for cid in json.loads(batch["check_ids_json"]):
+                    row = conn.execute("SELECT * FROM portfolio_checks WHERE check_id = ?", (cid,)).fetchone()
+                    check = self._portfolio_row(row)
+                    if check["summary_id"] is not None:
+                        continue  # A competing report already delivered this check.
+                    covered_ids.append(cid)
+                    snapshot = check["context"]["snapshot"]
+                    key = snapshot_key(snapshot)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    alerted = conn.execute(
+                        "SELECT 1 FROM outbox WHERE message_id = ?", (alert_message_id(user_id, snapshot),)
+                    ).fetchone()
+                    label = "Already alerted" if alerted else "Since the last report"
+                    finding = check["finding"]
+                    parts.append(f"## {label}: {finding['headline']}\n\n{finding['summary']}")
+                if not covered_ids:
+                    return False
+                body = "\n\n".join(parts)
+                conn.execute(
+                    "INSERT OR IGNORE INTO reports VALUES (?, ?, ?, ?, ?)",
+                    (reference_id, user_id, "Morning portfolio report", body, now_iso()),
+                )
+                conn.executemany(
+                    "UPDATE portfolio_checks SET summary_id = ? WHERE check_id = ?",
+                    [(reference_id, cid) for cid in covered_ids],
+                )
+            else:
+                raise ValueError("delivery kind must be alert or summary")
+            conn.execute("INSERT INTO outbox VALUES (?, ?, ?, ?, ?)", (message_id, user_id, "email", body, now_iso()))
+            return True
 
     # -- fake compute provider ---------------------------------------------
 

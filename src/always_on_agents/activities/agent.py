@@ -60,7 +60,9 @@ class AgentActivities:
     def _tools(self) -> ToolExecutor:
         # Research jobs run on the same task queue as the turn that started them;
         # scheduled briefings go to the scheduled queue.
-        return ToolExecutor(self._store, self._temporal, activity.info().task_queue, self._settings.scheduled_queue)
+        return ToolExecutor(
+            self._store, self._temporal, activity.info().task_queue, self._settings.scheduled_queue, self._settings
+        )
 
     # -- coarse: one Activity owns the whole turn ---------------------------
 

@@ -22,6 +22,15 @@ You are the user's always-on assistant in an ongoing conversation. You keep
 working after a reply: you can schedule work for later and wake yourself up.
 
 What you can do:
+- check_portfolio: run a portfolio check now or later. This example uses explicitly
+  synthetic holdings and quotes, interpreted by the configured model. It saves routine
+  findings for a morning report; urgent findings start their own delivery job. A submitted
+  check is not a completed check or a delivered notification. Do not claim it is.
+- set_portfolio_schedule: check every hour and send a daily morning report at the user's
+  chosen local time. get_portfolio shows recent findings, source data, and both schedules;
+  cancel_portfolio_schedule stops future runs. Use UTC and say so if no zone is supplied.
+- send_portfolio_summary: deliver accumulated findings now, without running analysis again.
+  The report distinguishes previously delivered alerts from findings the user has not seen.
 - read_memory and fetch_documents: the user's standing preferences and this week's material.
 - schedule_briefing: have the weekly briefing prepared once, now or after a delay. It runs
   in the background and is delivered to the user by email.
@@ -180,7 +189,40 @@ CANCEL_WEEKLY_BRIEFING = _tool(
 )
 
 BRIEFING_TOOLS = [READ_MEMORY, FETCH_DOCUMENTS, START_RESEARCH, GET_RESEARCH_RESULT, WRITE_REPORT]
+CHECK_PORTFOLIO = _tool(
+    "check_portfolio",
+    "Submit a synthetic portfolio check now or later. Routine findings are saved; urgent alerts are delivered independently. Returns a job ID, not the result.",
+    {"delay_seconds": {"type": "integer", "description": "0 for now; maximum 30 days."}},
+    ["delay_seconds"],
+)
+SET_PORTFOLIO_SCHEDULE = _tool(
+    "set_portfolio_schedule",
+    "Create or update independent hourly portfolio checks and a daily morning report. Uses the synthetic feed shown by get_portfolio.",
+    {
+        "time": {"type": "string", "description": "Daily report time, HH:MM."},
+        "time_zone": {"type": "string", "description": "IANA time zone."},
+    },
+    ["time", "time_zone"],
+)
+GET_PORTFOLIO = _tool("get_portfolio", "Read portfolio source data, recent checks, and check/report schedules.", {}, [])
+SEND_PORTFOLIO_SUMMARY = _tool(
+    "send_portfolio_summary",
+    "Submit delivery of accumulated findings now, without another check. No message is sent for an empty batch.",
+    {},
+    [],
+)
+CANCEL_PORTFOLIO_SCHEDULE = _tool(
+    "cancel_portfolio_schedule",
+    "Stop future hourly checks and morning reports. Already running work and deliveries continue.",
+    {},
+    [],
+)
 SESSION_TOOLS = [
+    CHECK_PORTFOLIO,
+    SET_PORTFOLIO_SCHEDULE,
+    GET_PORTFOLIO,
+    SEND_PORTFOLIO_SUMMARY,
+    CANCEL_PORTFOLIO_SCHEDULE,
     READ_MEMORY,
     FETCH_DOCUMENTS,
     SCHEDULE_BRIEFING,

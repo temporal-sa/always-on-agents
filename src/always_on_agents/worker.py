@@ -26,6 +26,7 @@ from temporalio.worker import Worker
 
 from .activities.agent import AgentActivities
 from .activities.memory import MemoryActivities
+from .activities.portfolio import PortfolioActivities
 from .activities.research import ResearchActivities
 from .activities.workspace import WorkspaceActivities
 from .config import Settings, load_dotenv
@@ -33,6 +34,7 @@ from .llm import ModelClient, build_model, verify_model_access
 from .store import AppStore
 from .workflows.briefing import BriefingTurnWorkflow, ResearchWorkflow
 from .workflows.memory import MemoryConsolidationWorkflow
+from .workflows.portfolio import PortfolioCheckWorkflow, PortfolioDeliveryWorkflow, PortfolioSummaryWorkflow
 from .workflows.session import SessionWorkflow
 from .workflows.workspace import WorkspaceLeaseWorkflow, WorkspacePoolWorkflow
 
@@ -43,6 +45,9 @@ WORKFLOWS = [
     WorkspacePoolWorkflow,
     WorkspaceLeaseWorkflow,
     SessionWorkflow,
+    PortfolioCheckWorkflow,
+    PortfolioSummaryWorkflow,
+    PortfolioDeliveryWorkflow,
 ]
 
 
@@ -68,6 +73,7 @@ def build_workers(
     research = ResearchActivities(store, model)
     memory = MemoryActivities(store, model)
     workspace = WorkspaceActivities(store, client, settings.pool_workflow_id)
+    portfolio = PortfolioActivities(store, model)
     activities = [
         agent.run_briefing_turn,
         agent.call_model,
@@ -89,6 +95,11 @@ def build_workers(
         workspace.claim_vm,
         workspace.snapshot_workspace,
         workspace.restore_workspace,
+        portfolio.prepare_portfolio_check,
+        portfolio.assess_portfolio,
+        portfolio.save_portfolio_finding,
+        portfolio.prepare_portfolio_summary,
+        portfolio.deliver_portfolio,
     ]
     # agent(trade-off): every queue registers everything, so the task_queue a caller picks
     # decides where work runs. Splitting queues across processes needs no code change.

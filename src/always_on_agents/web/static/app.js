@@ -1,11 +1,14 @@
-// Briefing Assistant frontend. Plain ES module, no build step.
+// Always-on Assistant frontend. Plain ES module, no build step.
 // Every view reads live state from the server, which reads it from Temporal
 // (Workflow queries, Activity and Schedule descriptions) and the app's store.
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,48}$/;
 // agent(constraint): the store.maybe_fail("...") names in src/, also listed in the README drills.
-const FAULT_POINTS = ["model_call", "after_model_call", "write_report", "deliver", "publish_memory", "provision_vm", "snapshot_workspace"];
+const FAULT_POINTS = ["model_call", "after_model_call", "write_report", "save_finding", "deliver", "after_delivery", "publish_memory", "provision_vm", "snapshot_workspace"];
 const SUGGESTIONS = [
+  "Check my portfolio now",
+  "Check my portfolio every hour and send a report at 7am America/Los_Angeles",
+  "Send my portfolio summary now",
   'Send me "hello" in 30 seconds',
   "Prepare my briefing in 2 minutes",
   "Send me my briefing every Monday at 8am",
@@ -225,6 +228,7 @@ function markdown(src) {
 
 const VIEWS = {
   assistant: AssistantView,
+  portfolio: PortfolioView,
   briefings: BriefingsView,
   memory: MemoryView,
   workspace: WorkspaceView,
@@ -700,6 +704,46 @@ function humanTool(name) {
     get_weekly_briefing: "checking your weekly briefing",
     cancel_weekly_briefing: "cancelling your weekly briefing",
   }[name] || (name || "this action").replace(/_/g, " ");
+}
+
+// ---------------------------------------------------------------------------
+// Portfolio (read-only): work, findings, and actual delivery are distinct.
+// ---------------------------------------------------------------------------
+
+function PortfolioView(root) {
+  const user = state.user;
+  root.append(pageHead("Portfolio", "Hourly checks save findings. Morning reports collect them; urgent alerts have their own delivery. Ask the assistant to check your portfolio or set a report time."));
+  const sourceBody = el("div");
+  const scheduleBody = el("div");
+  const checksBody = el("div");
+  const deliveryBody = el("div");
+  root.append(el("div", { class: "stack" },
+    el("div", { class: "grid two" }, card("Source data", sourceBody), card("Checks and morning report", scheduleBody)),
+    card("Saved findings", el("p", { class: "hint" }, "A saved finding does not mean a message was delivered. Actual deliveries appear below."), checksBody),
+    card("Delivered to you", deliveryBody),
+  ));
+  every(2500, async () => {
+    const [data, outbox] = await Promise.all([api(`/api/users/${user}/portfolio`), api(`/api/users/${user}/outbox`)]);
+    fill(sourceBody,
+      el("p", {}, data.source.synthetic ? "Synthetic holdings and quotes" : "Imported portfolio snapshot"),
+      el("p", { class: "hint" }, data.source.as_of || data.source.snapshot_id),
+      el("div", { class: "row" }, data.source.positions.map((p) => badge(`${p.symbol}: ${p.quantity} × ${p.price}`))),
+    );
+    fill(scheduleBody, data.schedules.length ? data.schedules.map((s) => el("div", { style: "margin-bottom:12px" },
+      el("strong", {}, s.kind === "check" ? "Portfolio checks" : "Morning report"),
+      el("p", {}, `${s.when} · ${s.time_zone}${s.paused ? " · Paused" : ""}`),
+      el("p", { class: "hint" }, `Next: ${fmtTime(s.next_runs[0])}`),
+    )) : el("p", { class: "empty" }, "No recurring checks yet. Ask the assistant to check every hour and set your morning report time."));
+    fill(checksBody, data.checks.length ? data.checks.map((c) => el("div", { class: "outbox-item" },
+      el("div", { class: "row" }, badge(c.finding ? (c.finding.urgency === "urgent" ? "Urgent finding" : "Routine finding") : "In progress", c.finding?.urgency === "urgent" ? "warn" : ""), el("span", { class: "hint" }, fmtTime(c.created_at))),
+      c.finding ? el("div", {}, el("h3", {}, c.finding.headline), el("p", {}, c.finding.summary)) : el("p", {}, "Preparing or analyzing the snapshot."),
+      wfLink(c.check_id, "View check"),
+    )) : el("p", { class: "empty" }, "No checks yet. Try “Check my portfolio now” in the assistant."));
+    const deliveries = outbox.filter((m) => m.message_id.startsWith("portfolio-"));
+    fill(deliveryBody, deliveries.length ? deliveries.map((m) => el("div", { class: "outbox-item" },
+      el("p", { class: "hint" }, fmtTime(m.created_at)), el("div", { html: markdown(m.body) }),
+    )) : el("p", { class: "empty" }, "Nothing delivered yet. Routine findings wait for a report."));
+  });
 }
 
 // ---------------------------------------------------------------------------

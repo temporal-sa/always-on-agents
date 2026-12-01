@@ -1,10 +1,16 @@
 # Always-on agents on Temporal: a reference implementation
 
-This is a runnable companion to *The durable execution behind always-on agents*.
-It follows the article's briefing assistant, which prepares a weekly report on
-schedule, delivers it, and remembers the user's feedback for next time. Each
-pattern the article describes is implemented as working Temporal code, with
-tests and recovery drills you can run on a laptop.
+This is a runnable companion to *The Durable Execution behind always-on agents*.
+It follows the article's portfolio assistant: check every hour, keep routine
+findings for a morning report, and deliver urgent alerts independently. Checks
+run analysis code in a workspace, save files before releasing compute, and
+read the preferences remembered from earlier conversations.
+
+The holdings and quotes are synthetic. The configured model interprets the
+calculated changes; the application owns scheduling, storage, delivery policy,
+and permissions. SQLite and local folders stand in for a database, email
+provider, VMs, and snapshot storage. Temporal is a real server, running the
+same Workflows and Activities used by the tests.
 
 The agent runs on Claude (`claude-opus-5-5`) by default, so you need a Claude
 API key or an `ant auth login` sign-in to run it. It can also run on Claude
@@ -14,6 +20,8 @@ through Amazon Bedrock, or on OpenAI models (see [Model providers](#model-provid
 
 | Article section | Pattern | Code |
 |---|---|---|
+| Schedule work and delivery independently | Two Schedules: hourly portfolio checks and a daily report in the user's time zone. Both skip overlapping runs, with separate catch-up windows. | `set_portfolio_schedules` in [`scheduling.py`](src/always_on_agents/scheduling.py) |
+| Deliver results when they matter | Save findings first. Urgent alerts start independent delivery Workflows; routine findings wait for a report. Reports use a fixed batch and label alerts that were already delivered. A late alert is suppressed if a report covered it. | [`workflows/portfolio.py`](src/always_on_agents/workflows/portfolio.py), [`activities/portfolio.py`](src/always_on_agents/activities/portfolio.py), `AppStore.deliver_portfolio` |
 | Submit work the same way, now or later | A Standalone Activity with a start delay. Now and later share one path, with no timer table or due-work poller. | [`scheduling.py`](src/always_on_agents/scheduling.py) `schedule_briefing`, [`activities/agent.py`](src/always_on_agents/activities/agent.py) `run_briefing_turn` |
 | | The agent's timer tool: `set_timer` submits a wake-up job through the same helper path; when it fires, it signals the session, and the agent acts on its note. | `schedule_wakeup`, `AgentActivities.wake_session`, `SessionWorkflow._set_timer` |
 | | A recurring Schedule that starts a Workflow per run. Delivery is its own Activity with its own retries. The assistant sets, moves, and cancels it from chat. | `set_weekly_briefing_schedule`, tools `set_weekly_briefing` / `get_weekly_briefing` / `cancel_weekly_briefing`, [`workflows/briefing.py`](src/always_on_agents/workflows/briefing.py) `BriefingTurnWorkflow` |
@@ -22,16 +30,50 @@ through Amazon Bedrock, or on OpenAI models (see [Model providers](#model-provid
 | | **A Workflow implementing a tool:** it returns a job id, and the agent collects the result later. | `ResearchWorkflow`, tools `start_research` / `get_research_result` in [`agent/tools.py`](src/always_on_agents/agent/tools.py) |
 | | Separate task queues for interactive, scheduled, and background work. | [`config.py`](src/always_on_agents/config.py), [`worker.py`](src/always_on_agents/worker.py) |
 | Manage the workspace between turns | A hot-pool controller: ready VMs, claims, health checks, orphan cleanup, rate-limited creation, Continue-As-New. | [`workflows/workspace.py`](src/always_on_agents/workflows/workspace.py) `WorkspacePoolWorkflow` |
+| | Portfolio checks claim a workspace exclusively, restore earlier files, run analysis code, save input/calculation/finding files, snapshot, then release. A second check for the same user waits for ownership. | `PortfolioCheckWorkflow`, `PortfolioActivities.prepare_portfolio_check` |
 | | Save-and-release: wait until idle, save files, record it, then release the VM. Restore when work returns. | `WorkspaceLeaseWorkflow` |
 | Update memory after the conversation ends | Batch by count or time. Preparation saves a proposal under a stable batch id; publication commits it with its coverage in one transaction. | [`workflows/memory.py`](src/always_on_agents/workflows/memory.py), [`activities/memory.py`](src/always_on_agents/activities/memory.py), [`store.py`](src/always_on_agents/store.py) `publish_batch` |
 | | A fixed Workflow ID per user with the Fail conflict policy, plus a nightly Schedule with Skip overlap. | [`app.py`](src/always_on_agents/app.py) `consolidate_now`, `ensure_nightly_memory_schedule` |
-| Define retries and cleanup alongside the work | When retries run out, ask an operator and wait. An approval with a deadline expires and triggers cleanup. | `MemoryConsolidationWorkflow._publish`, `SessionWorkflow._approval_gate` |
-| Coordinate sessions and approvals | One Workflow per session. Accepting a message is separate from finishing it; messages start, join, or queue. Approval is tied to exact parameters and rechecked when the action runs. Clients reconnect by event offset. The session's agent can set timers, schedule briefings, run research, and its conversations feed memory. | [`workflows/session.py`](src/always_on_agents/workflows/session.py) |
+| Define retries and cleanup alongside the work | A portfolio check saves files and releases its workspace even if analysis fails. Memory publication asks an operator and waits after retries run out. Approval deadlines expire and trigger cleanup. | `PortfolioCheckWorkflow.run`, `MemoryConsolidationWorkflow._publish`, `SessionWorkflow._approval_gate` |
+| Keep approvals with the session | One Workflow per session. Accepting a message is separate from finishing it; messages start, join, or queue. Approval is tied to exact parameters and rechecked when the action runs. Clients reconnect by event offset. Chat can start checks, manage portfolio schedules, collect reports, and feed memory. | [`workflows/session.py`](src/always_on_agents/workflows/session.py), [`agent/tools.py`](src/always_on_agents/agent/tools.py) |
 | Start small and test recovery | Fault injection, an operation log, recovery drills, and tests. | [Recovery drills](#recovery-drills), [`tests/`](tests) |
 
 The session Workflow is a small, self-contained version of the patterns in the
 experimental [Temporal Agent Kit](https://github.com/temporal-community/temporal-agent-kit).
 It does not depend on the Kit.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    chat[Chat] --> session[Session Workflow]
+    session --> check[Portfolio check Workflow]
+    hourly[Hourly Schedule] --> check
+    check --> pool[Workspace pool Workflow]
+    check --> analysis[Restore files → calculate → model → save finding]
+    analysis --> cleanup[Snapshot files → release workspace]
+    analysis --> findings[(Saved findings)]
+    analysis -->|urgent| delivery[Independent delivery Workflow]
+    morning[Morning Schedule] --> report[Pin report batch]
+    findings --> report
+    report --> delivery
+    delivery --> ledger[(Delivered messages and coverage)]
+    ledger -->|already alerted / already covered| delivery
+    session --> memory[Prepare memory → publish revision]
+    memory --> analysis
+```
+
+The Workflow Worker runs orchestration; Activity Workers call the model and
+the application's systems. One development process polls all three queues;
+separate processes can poll interactive, scheduled, and background queues.
+The application still supplies its agent runtime, model clients, stores,
+compute and delivery adapters, and authorization rules.
+
+The portfolio check uses fixed Workflow steps around one model call. The
+briefing example remains alongside it to compare a whole turn in one Activity
+with an agent loop that records each model and tool call. `ResearchWorkflow`
+shows a Workflow used as a tool. Runtime-specific checkpoint persistence is
+an alternative discussed in the article, rather than an adapter included here.
 
 ## Layout
 
@@ -47,8 +89,8 @@ src/always_on_agents/
   store.py             the application's own systems, simulated: SQLite memory store, reports,
                        outbox, fake VM provider and snapshots, operation log, fault injection
   agent/               prompts and tools, the in-process agent loop, message helpers
-  activities/          agent, research, memory, workspace Activities, plus background heartbeats
-  workflows/           briefing turn and research tool, memory, workspace pool and lease, session
+  activities/          portfolio, agent, research, memory, workspace Activities, plus heartbeats
+  workflows/           portfolio check/report/delivery, briefing/research, memory, workspace, session
   web/                 FastAPI server and a no-build HTML/JS frontend (`agent-web`)
 tests/                 tests against a local dev server
 AGENTS.md              rules for coding agents and the commands that check a change (CLAUDE.md imports it)
@@ -62,7 +104,7 @@ The code carries two sets of comments, written for different readers.
 - **For people:** module docstrings teach each pattern: the problem, how
   Temporal solves it, what to notice in the code, and which drill shows it
   happening. Short inline comments explain the reason behind a decision. A
-  good reading order is `workflows/agent_loop.py`, `scheduling.py`,
+  good reading order is `workflows/portfolio.py`, `scheduling.py`, `workflows/agent_loop.py`,
   `workflows/memory.py`, `workflows/session.py`, then `workflows/workspace.py`.
 - **For coding agents:** [`AGENTS.md`](AGENTS.md) holds the repo-wide rules
   and the test and lint commands. Inline, a comment starting
@@ -101,29 +143,49 @@ uv run agent-worker
 Then, in another terminal:
 
 ```bash
-uv run agent schedule alice --in 30s
+uv run agent portfolio check alice --id portfolio-check-alice-first --wait
 ```
 
 ```bash
-uv run agent job briefing-alice-<due> --wait
+uv run agent portfolio status alice
 ```
 
 ```bash
-uv run agent turn alice
+uv run agent portfolio report alice --id portfolio-report-alice-first --wait
 ```
 
 ```bash
-uv run agent feedback alice "Next time, lead with the decisions that need my attention." --batch-size 1
+uv run agent portfolio schedule alice --at 07:00 --tz America/Los_Angeles
 ```
 
 ```bash
-uv run agent turn alice
+uv run agent portfolio feed alice --scenario urgent
+uv run agent portfolio check alice --id portfolio-check-alice-urgent --wait
+uv run agent outbox alice
 ```
 
-The second turn's report leads with "Decisions that need your attention".
-Check the report and the outbox with `uv run agent report --user alice` and
-`uv run agent outbox alice`. The Temporal UI at http://localhost:8233 shows
-every Workflow, Activity, and Schedule.
+The first check saves a routine finding without notifying. The report sends
+it later. Switching the synthetic feed to `urgent` produces an 8% ALFA move;
+the model classifies it using the prompt and remembered preferences. An urgent
+finding starts a separate delivery job. `--wait` waits for the check or report
+handoff, so delivery may still be retrying when the command returns.
+
+Reuse `--id` when retrying a submission. To schedule a one-off check, add
+`--in 30s`; it uses a delayed Workflow start because the check has several
+recovery boundaries. The smaller `agent schedule alice --in 30s` demo still
+uses the article's Standalone Activity helper. `agent schedule --at` requires
+a timezone-aware timestamp and normalizes it to UTC without truncating the ID.
+
+`agent portfolio cancel alice` removes both recurring Schedules. Existing
+checks, reports, and delivery jobs continue. To supply different input, use
+`agent portfolio feed alice --file snapshot.json`; its format is the object
+shown by `agent portfolio status alice`. No live feed or trading API is included.
+
+Teach a preference through chat, or run `agent feedback alice "Only alert me
+on moves of 10% or more." --batch-size 1`. Once consolidation publishes it,
+later portfolio checks include the new memory revision. Report assembly uses
+saved findings; it does not run another model analysis. The Temporal UI at
+http://localhost:8233 shows each Workflow, Activity, and Schedule.
 
 ### Web frontend
 
@@ -152,6 +214,11 @@ tool: it binds to `127.0.0.1` and has no authentication.
   Server-Sent Events, and each event's id is the session's event number.
   **Disconnect** and **Reconnect** show the stream picking up from the last
   event you saw, the same way a browser resumes with `Last-Event-ID`.
+- **Portfolio** (read-only): source data, hourly checks and morning-report
+  schedules, saved findings, and actual deliveries. Ask the assistant "Check
+  my portfolio every hour and send a report at 7am America/Los_Angeles" or
+  "Send my portfolio summary now". A saved finding and a delivered message
+  are shown separately.
 - **Briefings** (read-only): the briefings the assistant scheduled (each a
   Standalone Activity, with a countdown while it waits), the weekly Schedule,
   recent briefing Workflows, reports, and the outbox. To get a briefing, ask
@@ -235,6 +302,47 @@ Two tools make the results visible:
   `snapshot_workspace`.
 - `uv run agent ops [--op OP] [--key PREFIX]` is the operation log: every
   model call, tool call, delivery, and provider call, with its attempt number.
+
+### Portfolio: make delivery fail after analysis finishes
+
+With no other demos running, use a fresh user so earlier notification IDs and
+remembered thresholds do not affect the result:
+
+```bash
+uv run agent portfolio feed portfolio-demo --scenario urgent
+uv run agent fault deliver 3
+uv run agent portfolio check portfolio-demo --id portfolio-check-demo-outage --wait
+uv run agent ops --op portfolio:model --key portfolio-check-demo-outage
+uv run agent ops --op portfolio:delivery_attempt
+```
+
+If the model marks the finding urgent, the check completes while the separate
+delivery Workflow backs off. Stop and restart the worker during that wait.
+The delivery resumes; `portfolio:model` still has one completed inference
+attempt, and the outbox gets one alert. The ordinary caveat still applies:
+a crash before Temporal records the model Activity's completion can repeat it.
+
+```bash
+uv run agent portfolio report portfolio-demo --id portfolio-report-demo-morning --wait
+uv run agent outbox portfolio-demo
+```
+
+The report labels the delivered alert **Already alerted**. If the morning
+report is delivered first instead, it covers the finding and a late alert is
+suppressed. Rechecking the same synthetic feed event shares the alert's
+notification ID. Change the input snapshot to simulate a new market event.
+
+For the storage boundary, inject `agent fault save_finding 2` before a new
+check: only the write retries, using the recorded model response. For the
+delivery boundary after an external effect, inject `agent fault after_delivery
+1`: the outbox commits, the Activity fails before returning, and its retry
+finds the existing message ID. Clear remaining faults with `agent fault --clear`.
+
+The check's workspace contains its input, calculated changes, and finding.
+Its snapshot completes before release; a subsequent check restores those
+files. A model failure also runs the snapshot-and-release cleanup. The warm
+pool deliberately keeps ready capacity; releasing a workspace does not imply
+that every VM is destroyed.
 
 ### 1. Restart the worker before a scheduled wake-up
 
@@ -409,6 +517,10 @@ Activity more than once, so every side effect carries a key:
 |---|---|
 | Report write | turn id (the Workflow ID or Standalone Activity ID) |
 | Briefing delivery | `{turn_id}:delivery` |
+| Portfolio check | a stable caller-supplied Workflow ID; reuse returns the existing run |
+| Urgent portfolio alert | user plus a hash of the feed snapshot; repeated checks share one notification ID |
+| Morning report | a fixed batch of saved check IDs, pinned under the report Workflow ID; coverage commits with delivery |
+| Portfolio delivery | independent child Workflow with `ABANDON` parent-close policy; the local provider commits message ID and coverage in one transaction |
 | Sharing a report | the approval id: one approval, at most one send |
 | Research job | `research-{turn_id}-{tool_use_id}` with `USE_EXISTING` |
 | VM creation | a request id generated by the pool; the provider deduplicates on it |
@@ -433,13 +545,29 @@ Continue-As-New to keep each run's history bounded.
 
 **Cost.** A scheduled wake-up as a Standalone Activity is one billable Action
 on Temporal Cloud, before retries. A Workflow that only starts one Activity is
-two.
+two. A Schedule firing costs three Actions before its Activities. The portfolio
+example uses Workflows for its multiple recovery boundaries, so the one-Action
+Standalone Activity claim does not describe the whole check or delivery path.
 
 **What's simulated.** `store.py` stands in for the application's database,
 compute provider, and object storage. Temporal coordinates those operations;
 the application still makes the provider calls. A waiting Workflow does not
 suspend a VM or stop its charges. Pool size, idle timeout, and snapshot policy
 are application decisions.
+
+The portfolio feed is synthetic unless replaced with an imported snapshot.
+The calculations run as Activity code against a local folder representing the
+leased VM; this does not launch a remote VM or execute generated code. The
+model is real and receives the pinned input, calculated changes, current memory,
+recent findings, and recently delivered messages. There is no trading tool.
+
+The outbox is the local email provider and delivery ledger. A production adapter
+must honor the message ID at the destination as well: a database row alone
+cannot make a remote send exactly once. Pinning a report does not mark findings
+covered: if it is cancelled before handoff, later reports can still include them.
+Overlapping report batches skip findings another report has already delivered.
+Temporal's duplicate-ID protection is bounded by history retention;
+the application ledger supplies persistent delivery deduplication here.
 
 ## Tests
 
@@ -466,3 +594,7 @@ cover:
 - the chat's timers (including one that fires after the session ended), scheduled briefings, and memory
 - the web API, including the session stream resuming from `Last-Event-ID`
 - replay of each Workflow type
+- portfolio checks, timezone-aware submission IDs, independent schedules, and fixed report batches
+- saved-file restoration and exclusive workspace ownership across overlapping checks
+- delivery retries and worker restart without repeated analysis; deduplication after an unrecorded delivery completion
+- already-delivered alerts in morning reports, and suppression of alerts covered by a report
