@@ -33,7 +33,7 @@ from .config import Settings, load_dotenv
 from .llm import ModelClient, build_model, verify_model_access
 from .store import AppStore
 from .workflows.briefing import BriefingTurnWorkflow, ResearchWorkflow
-from .workflows.memory import MemoryConsolidationWorkflow
+from .workflows.memory import MemoryConsolidationWorkflow, NightlyMemoryWorkflow
 from .workflows.portfolio import PortfolioCheckWorkflow, PortfolioDeliveryWorkflow, PortfolioSummaryWorkflow
 from .workflows.session import SessionWorkflow
 from .workflows.workspace import WorkspaceLeaseWorkflow, WorkspacePoolWorkflow
@@ -42,6 +42,7 @@ WORKFLOWS = [
     BriefingTurnWorkflow,
     ResearchWorkflow,
     MemoryConsolidationWorkflow,
+    NightlyMemoryWorkflow,
     WorkspacePoolWorkflow,
     WorkspaceLeaseWorkflow,
     SessionWorkflow,
@@ -71,13 +72,14 @@ def build_workers(
     model = build_model(settings, store, model)
     agent = AgentActivities(store, model, client, settings)
     research = ResearchActivities(store, model)
-    memory = MemoryActivities(store, model)
+    memory = MemoryActivities(store, model, client, settings)
     workspace = WorkspaceActivities(store, client, settings.pool_workflow_id)
     portfolio = PortfolioActivities(store, model)
     activities = [
         agent.run_briefing_turn,
         agent.call_model,
         agent.run_tool,
+        agent.pin_approval_target,
         agent.deliver_message,
         agent.schedule_wakeup,
         agent.wake_session,
@@ -86,6 +88,7 @@ def build_workers(
         research.summarize_sources,
         memory.prepare_memory_batch,
         memory.publish_memory_revision,
+        memory.request_flush,
         memory.notify_operator,
         workspace.provision_vm,
         workspace.check_vm_health,

@@ -33,9 +33,9 @@ through Amazon Bedrock, or on OpenAI models (see [Model providers](#model-provid
 | | Portfolio checks claim a workspace exclusively, restore earlier files, run analysis code, save input/calculation/finding files, snapshot, then release. A second check for the same user waits for ownership. | `PortfolioCheckWorkflow`, `PortfolioActivities.prepare_portfolio_check` |
 | | Save-and-release: wait until idle, save files, record it, then release the VM. Restore when work returns. | `WorkspaceLeaseWorkflow` |
 | Update memory after the conversation ends | Batch by count or time. Preparation saves a proposal under a stable batch id; publication commits it with its coverage in one transaction. | [`workflows/memory.py`](src/always_on_agents/workflows/memory.py), [`activities/memory.py`](src/always_on_agents/activities/memory.py), [`store.py`](src/always_on_agents/store.py) `publish_batch` |
-| | A fixed Workflow ID per user with the Fail conflict policy, plus a nightly Schedule with Skip overlap. | [`app.py`](src/always_on_agents/app.py) `consolidate_now`, `ensure_nightly_memory_schedule` |
+| | One fixed Workflow ID per user does all consolidation. A manual start uses the Fail conflict policy. The nightly Schedule (Skip overlap) sends `flush` to that Workflow instead of consolidating beside it, so no two runs pay for the same model pass. | [`app.py`](src/always_on_agents/app.py) `consolidate_now`, `flush_consolidation`; [`scheduling.py`](src/always_on_agents/scheduling.py) `ensure_nightly_memory_schedule`; `NightlyMemoryWorkflow` |
 | Define retries and cleanup alongside the work | A portfolio check saves files and releases its workspace even if analysis fails. Memory publication asks an operator and waits after retries run out. Approval deadlines expire and trigger cleanup. | `PortfolioCheckWorkflow.run`, `MemoryConsolidationWorkflow._publish`, `SessionWorkflow._approval_gate` |
-| Keep approvals with the session | One Workflow per session. Accepting a message is separate from finishing it; messages start, join, or queue. Approval is tied to exact parameters and rechecked when the action runs. Clients reconnect by event offset. Chat can start checks, manage portfolio schedules, collect reports, and feed memory. | [`workflows/session.py`](src/always_on_agents/workflows/session.py), [`agent/tools.py`](src/always_on_agents/agent/tools.py) |
+| Keep approvals with the session | One Workflow per session. Accepting a message is separate from finishing it; messages start, join, or queue. An approval names the exact report and parameters, and is rechecked when the action runs. Clients reconnect by event offset. Chat can start checks, manage portfolio schedules, collect reports, and feed memory. | [`workflows/session.py`](src/always_on_agents/workflows/session.py), [`agent/tools.py`](src/always_on_agents/agent/tools.py) |
 | Start small and test recovery | Fault injection, an operation log, recovery drills, and tests. | [Recovery drills](#recovery-drills), [`tests/`](tests) |
 
 The session Workflow is a small, self-contained version of the patterns in the
@@ -457,7 +457,8 @@ uv run agent session send s1 "Please share my report with frank@example.com"
 uv run agent session follow s1
 ```
 
-`follow` prints `approval_requested` with the exact parameters and a digest.
+`follow` prints `approval_requested` with the exact parameters, including the
+report that will be sent, and a digest.
 Press Ctrl-C to disconnect, and restart the worker too if you like. Then
 reconnect from the last event you saw and approve:
 
@@ -472,7 +473,9 @@ uv run agent session approve s1
 The assistant replies that the report was shared, and `agent outbox erin`
 shows exactly one `share:` message. Approving again reports no pending
 approvals. An approval only ever authorizes the digest that was shown, and
-the tool rechecks the digest and the deadline when it runs. With
+the tool rechecks the digest and the deadline when it runs. The report is
+resolved before you are asked and is part of the digest, so a newer report
+written while the approval waits is not the one sent. With
 `--approval-timeout 30s` on `session start`, the approval expires, cleanup
 sends a "nothing was sent" notice, and the agent tells the user.
 
@@ -521,7 +524,7 @@ Activity more than once, so every side effect carries a key:
 | Urgent portfolio alert | user plus a hash of the feed snapshot; repeated checks share one notification ID |
 | Morning report | a fixed batch of saved check IDs, pinned under the report Workflow ID; coverage commits with delivery |
 | Portfolio delivery | independent child Workflow with `ABANDON` parent-close policy; the local provider commits message ID and coverage in one transaction |
-| Sharing a report | the approval id: one approval, at most one send |
+| Sharing a report | the approval id: one approval, at most one send. The approved report id is in the digest. |
 | Research job | `research-{turn_id}-{tool_use_id}` with `USE_EXISTING` |
 | VM creation | a request id generated by the pool; the provider deduplicates on it |
 | Workspace save | `{workspace_id}-{run_id}` |
@@ -587,10 +590,10 @@ cover:
 - scheduling and duplicate rejection, and a delayed job outliving a worker
 - coarse vs. fine-grained retry counts, and a worker restart mid-turn
 - the workflow-as-tool
-- memory batching, publication recovery, operator escalation, and stale batches
+- memory batching, publication recovery, operator escalation, stale batches, and a nightly run that joins the running consolidation instead of repeating its model pass
 - the pool's health checks, orphan cleanup, rate limiting, and Continue-As-New
 - save and restore
-- approvals (restart, wrong digest, denial, expiry) and join/queue
+- approvals (restart, wrong digest, denial, expiry, the approved report is the one sent, a retry after the deadline) and join/queue
 - the chat's timers (including one that fires after the session ended), scheduled briefings, and memory
 - the web API, including the session stream resuming from `Last-Event-ID`
 - replay of each Workflow type

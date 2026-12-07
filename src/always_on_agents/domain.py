@@ -59,6 +59,19 @@ class ApprovalGrant:
 
 
 @dataclass
+class ApprovalTarget:
+    """What an approval will authorize, resolved before the user is asked.
+
+    ``input`` is the tool call's input plus anything the tool would otherwise
+    look up when it runs (for ``share_report``, the report). The approval
+    digest covers all of it.
+    """
+
+    input: dict[str, Any]
+    error: str = ""  # set when there is nothing to approve; the tool call fails with it
+
+
+@dataclass
 class ToolCall:
     name: str
     input: dict[str, Any]

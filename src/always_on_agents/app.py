@@ -11,7 +11,7 @@ Most of what makes them safe is in the Workflow ID and the conflict policy:
 * ``FAIL``: "start one, and tell me if one is already running"
   (``consolidate_now``).
 * Signal-with-start: "deliver this, starting the Workflow if needed"
-  (``notify_consolidation``).
+  (``notify_consolidation``, ``flush_consolidation``).
 """
 
 from __future__ import annotations
@@ -136,6 +136,22 @@ async def notify_consolidation(
         task_queue=settings.background_queue,
         start_signal="interaction_recorded",
         start_signal_args=[interaction_id],
+    )
+
+
+async def flush_consolidation(client: Client, settings: Settings, user_id: str) -> None:
+    """Have the user's consolidation Workflow process whatever is pending now (signal-with-start).
+
+    If it is running, it gets the ``flush`` signal; if not, it starts. Either
+    way one Workflow per user does the consolidating, so no second run pays
+    for a model pass over the same interactions.
+    """
+    await client.start_workflow(
+        MemoryConsolidationWorkflow.run,
+        ConsolidationInput(user_id=user_id, flush_now=True),
+        id=consolidation_workflow_id(user_id),
+        task_queue=settings.background_queue,
+        start_signal="flush",
     )
 
 

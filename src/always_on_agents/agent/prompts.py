@@ -138,7 +138,8 @@ WRITE_REPORT = _tool(
 )
 SHARE_REPORT = _tool(
     "share_report",
-    "Share the user's latest report with another person. Requires the user's approval.",
+    "Share the user's latest report with another person. Requires the user's approval, which names "
+    "the report; that report is the one sent.",
     {
         "recipient": {"type": "string", "description": "Email address of the recipient."},
         "note": {"type": "string", "description": "Optional short note to include."},

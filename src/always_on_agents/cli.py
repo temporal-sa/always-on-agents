@@ -343,7 +343,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = cmd("consolidate", cmd_consolidate, "Start consolidation now (rejected if one is running).")
     sp.add_argument("user")
 
-    sp = cmd("nightly", cmd_nightly, "Create a nightly consolidation Schedule (Skip overlap policy).")
+    sp = cmd("nightly", cmd_nightly, "Create or update a nightly Schedule that flushes the user's consolidation.")
     sp.add_argument("user")
     sp.add_argument("--cron", default="0 3 * * *")
 

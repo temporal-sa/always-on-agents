@@ -4,6 +4,10 @@
   ``memory-consolidation-{user_id}``). The Workflow waits durably until either
   ``batch_size`` interactions have arrived or ``max_wait_seconds`` have passed
   since the first one.
+* That one Workflow ID per user does all of the consolidating.
+  ``consolidate_now`` starts the same ID, and the nightly Schedule's
+  ``NightlyMemoryWorkflow`` sends it ``flush``, so two runs never pay for the
+  same model pass.
 * Preparation (one Activity) snapshots the batch, runs the model pass,
   validates the proposal, and saves it.
 * Publication (another Activity) commits the saved proposal and the record of
@@ -216,3 +220,24 @@ class MemoryConsolidationWorkflow:
                     summary="ask an operator for help",
                 )
                 await workflow.wait_condition(lambda: self._operator_retry)
+
+
+@workflow.defn
+class NightlyMemoryWorkflow:
+    """What the nightly Schedule starts: a nudge to the user's one consolidation Workflow.
+
+    A Schedule appends the run time to every Workflow ID it starts, so it can't
+    start ``memory-consolidation-{user_id}`` itself. Consolidating here would
+    run beside an event-triggered run and pay for a second model pass over the
+    same interactions. Instead this sends ``flush`` to the per-user Workflow,
+    starting it if needed.
+    """
+
+    @workflow.run
+    async def run(self, user_id: str) -> None:
+        await workflow.execute_activity_method(
+            MemoryActivities.request_flush,
+            user_id,
+            start_to_close_timeout=timedelta(seconds=30),
+            summary="flush the user's consolidation",
+        )

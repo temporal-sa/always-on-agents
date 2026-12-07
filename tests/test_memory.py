@@ -7,12 +7,17 @@ from datetime import timedelta
 
 import pytest
 
-from always_on_agents import app
+from always_on_agents import app, scheduling
 from always_on_agents.domain import ConsolidationInput, ConsolidationOutcome
 from always_on_agents.store import StaleBatchError
-from always_on_agents.workflows.memory import MemoryConsolidationWorkflow, consolidation_workflow_id
+from always_on_agents.workflows.memory import (
+    MemoryConsolidationWorkflow,
+    NightlyMemoryWorkflow,
+    consolidation_workflow_id,
+)
 
-from .conftest import assert_replays, eventually
+from .conftest import assert_replays, eventually, running_workers
+from .fake_model import FakeModel
 
 FEEDBACK = "Next time, lead with the decisions that need my attention."
 
@@ -87,6 +92,41 @@ async def test_second_start_is_rejected_while_running(client, settings, store, w
     # Now nothing is running, so a direct start is accepted (and finds nothing to do).
     assert await app.consolidate_now(client, settings, "erin")
     assert (await _handle(client, "erin").result()).revisions_published == []
+
+
+async def test_nightly_run_joins_the_running_consolidation(client, settings, store):
+    # The nightly Schedule fires while an event-triggered run is paying for its model pass.
+    store.record_interaction("olga", FEEDBACK, "ix-olga-1")
+    async with running_workers(client, settings, model=FakeModel(latency_seconds=1.0)):
+        assert await app.consolidate_now(client, settings, "olga")
+        await eventually(lambda: _status_is(client, "olga", "preparing"))
+        nightly = await client.start_workflow(
+            NightlyMemoryWorkflow.run,
+            "olga",
+            id="memory-nightly-olga-2026-12-07T03:00:00Z",  # as a Schedule names its runs
+            task_queue=settings.background_queue,
+        )
+        await nightly.result()
+        outcome = await _handle(client, "olga").result()
+    assert outcome.revisions_published == [1]
+    assert len([o for o in store.ops("model_call") if o["detail"] == "memory"]) == 1
+    await assert_replays(nightly)
+    await assert_replays(_handle(client, "olga"))
+
+
+async def test_nightly_schedule_flushes_the_users_consolidation(client, settings, store, workers):
+    store.record_interaction("pete", FEEDBACK, "ix-pete-1")
+    kwargs = {"task_queue": settings.background_queue}
+    schedule_id = await scheduling.ensure_nightly_memory_schedule(client, "pete", **kwargs)
+    try:
+        assert await scheduling.ensure_nightly_memory_schedule(client, "pete", **kwargs) == schedule_id  # update
+        schedule = client.get_schedule_handle(schedule_id)
+        assert (await schedule.describe()).schedule.action.workflow == "NightlyMemoryWorkflow"
+        await schedule.trigger()
+        await eventually(lambda: asyncio.to_thread(lambda: store.current_memory("pete")[0] == 1))
+        assert len([o for o in store.ops("model_call") if o["detail"] == "memory"]) == 1
+    finally:
+        await client.get_schedule_handle(schedule_id).delete()
 
 
 async def test_new_preference_reaches_the_next_briefing(client, settings, store, workers):

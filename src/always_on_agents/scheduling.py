@@ -43,9 +43,9 @@ from temporalio.exceptions import ActivityAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
 from .activities.agent import AgentActivities
-from .domain import BriefingTurnInput, ConsolidationInput, PortfolioCheckInput, PortfolioSummaryInput, WakeUp
+from .domain import BriefingTurnInput, PortfolioCheckInput, PortfolioSummaryInput, WakeUp
 from .workflows.briefing import BriefingTurnWorkflow
-from .workflows.memory import MemoryConsolidationWorkflow
+from .workflows.memory import NightlyMemoryWorkflow
 from .workflows.portfolio import PortfolioCheckWorkflow, PortfolioSummaryWorkflow
 
 run_briefing_turn = AgentActivities.run_briefing_turn
@@ -232,28 +232,31 @@ async def cancel_weekly_briefing_schedule(client: Client, user_id: str) -> bool:
 async def ensure_nightly_memory_schedule(
     client: Client, user_id: str, *, task_queue: str, cron: str = "0 3 * * *", time_zone: str = "UTC"
 ) -> str:
-    """Periodic consolidation. The default Skip overlap policy skips a run while
-    the previous run from this Schedule is still in progress."""
+    """Periodic consolidation, without a second consolidator.
+
+    Each run sends ``flush`` to the user's one consolidation Workflow rather
+    than consolidating beside it, so a nightly run and an event-triggered run
+    never repeat the same model pass. The default Skip overlap policy skips a
+    run while the previous run from this Schedule is still in progress.
+    Calling this again updates an existing Schedule to this action.
+    """
     schedule_id = f"nightly-memory-{user_id}"
+    schedule = Schedule(
+        action=ScheduleActionStartWorkflow(
+            NightlyMemoryWorkflow.run,
+            user_id,
+            # agent(constraint): a Schedule appends the run time to this id, so it can't be the
+            # per-user consolidation id. That is why the run only forwards a flush.
+            id=f"memory-nightly-{user_id}",
+            task_queue=task_queue,
+        ),
+        spec=ScheduleSpec(cron_expressions=[cron], time_zone_name=time_zone),
+        policy=SchedulePolicy(overlap=ScheduleOverlapPolicy.SKIP),
+    )
     try:
-        await client.create_schedule(
-            schedule_id,
-            Schedule(
-                action=ScheduleActionStartWorkflow(
-                    MemoryConsolidationWorkflow.run,
-                    ConsolidationInput(user_id=user_id, flush_now=True),
-                    # agent(trade-off): a Schedule appends the run time to this id, so nightly runs
-                    # can't share the per-user consolidation id and may overlap it. That is safe:
-                    # store.publish_batch raises StaleBatchError for the later publish.
-                    id=f"memory-nightly-{user_id}",
-                    task_queue=task_queue,
-                ),
-                spec=ScheduleSpec(cron_expressions=[cron], time_zone_name=time_zone),
-                policy=SchedulePolicy(overlap=ScheduleOverlapPolicy.SKIP),
-            ),
-        )
+        await client.create_schedule(schedule_id, schedule)
     except ScheduleAlreadyRunningError:
-        pass
+        await client.get_schedule_handle(schedule_id).update(lambda _: ScheduleUpdate(schedule=schedule))
     return schedule_id
 
 

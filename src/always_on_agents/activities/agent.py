@@ -31,6 +31,7 @@ from ..agent.runtime import AgentRuntime
 from ..agent.tools import ToolExecutor
 from ..config import Settings
 from ..domain import (
+    ApprovalTarget,
     DeliveryRequest,
     InteractionRecord,
     ModelRequest,
@@ -113,6 +114,11 @@ class AgentActivities:
     async def run_tool(self, call: ToolCall) -> ToolResult:
         async with heartbeating(lambda: call.name):
             return await self._tools().execute(call)
+
+    @activity.defn
+    async def pin_approval_target(self, call: ToolCall) -> ApprovalTarget:
+        """Resolve what an approval will cover, before the session asks the user."""
+        return await self._tools().approval_target(call)
 
     @activity.defn
     def deliver_message(self, request: DeliveryRequest) -> bool:

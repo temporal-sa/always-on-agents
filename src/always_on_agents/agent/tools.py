@@ -6,7 +6,9 @@ effects; only the recovery boundary differs.
 
 Tools that change the outside world are idempotent per turn (``write_report``
 upserts under the turn id) or per approval (``share_report`` delivers once per
-approval id), so a retried call never doubles its effect.
+approval id), so a retried call never doubles its effect. An approval names
+everything the tool acts on (``approval_target``), so what runs is what the
+user approved.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from temporalio.client import Client, WorkflowFailureError
 from temporalio.common import WorkflowIDConflictPolicy
 
 from ..config import Settings
-from ..domain import ResearchInput, ResearchOutcome, ToolCall, ToolResult
+from ..domain import ApprovalTarget, ResearchInput, ResearchOutcome, ToolCall, ToolResult
 from ..store import AppStore
 from .messages import approval_digest
 from .prompts import MAX_DELAY_SECONDS
@@ -263,18 +265,39 @@ class ToolExecutor:
             raise ToolInputError("share_report requires an approval")
         if grant.digest != approval_digest(call.name, call.input):
             raise ToolInputError("the approval does not cover these parameters")
+        recipient = str(call.input.get("recipient", ""))
+        report_id = str(call.input.get("report_id", ""))
+        # The approval id is the idempotency key: one approval, at most one send.
+        message_id = f"share:{grant.approval_id}"
+        # agent(invariant): check for an earlier send before the deadline. A retry that runs
+        # after the deadline must report the send that happened, not "nothing was sent".
+        if await asyncio.to_thread(self._store.delivered, message_id):
+            return json.dumps({"shared_with": recipient, "report_id": report_id, "duplicate": True})
         if datetime.now(UTC) > datetime.fromisoformat(grant.expires_at):
             raise ToolInputError("the approval expired before the action ran")
-        recipient = str(call.input.get("recipient", ""))
+        # Send the report the user approved, never whichever report is newest now.
+        report = await asyncio.to_thread(self._store.get_report, report_id) if report_id else None
+        if report is None or report["user_id"] != call.user_id:
+            raise ToolInputError("the approval does not name a report that can be shared")
+        body = f"{call.input.get('note', '')}\n\n{report['body']}".strip()
+        sent = await asyncio.to_thread(self._store.deliver, message_id, call.user_id, f"share:{recipient}", body)
+        return json.dumps({"shared_with": recipient, "report_id": report_id, "duplicate": not sent})
+
+    # -- resolving what an approval covers -----------------------------------
+
+    async def approval_target(self, call: ToolCall) -> ApprovalTarget:
+        """Resolve what an approval for this call will authorize, before the user is asked.
+
+        The approval digest covers the result, so the user approves the exact
+        thing the tool acts on, not whatever is current when it runs.
+        """
+        if call.name != "share_report":
+            return ApprovalTarget(dict(call.input))
         report = await asyncio.to_thread(self._store.latest_report, call.user_id)
         if report is None:
-            raise ToolInputError("there is no report to share yet")
-        body = f"{call.input.get('note', '')}\n\n{report['body']}".strip()
-        # The approval id is the idempotency key: one approval, at most one send.
-        sent = await asyncio.to_thread(
-            self._store.deliver, f"share:{grant.approval_id}", call.user_id, f"share:{recipient}", body
-        )
-        return json.dumps({"shared_with": recipient, "report_id": report["report_id"], "duplicate": not sent})
+            return ApprovalTarget({}, "There is no report to share yet. Nothing was sent.")
+        # Resolved values go last, so the model can't supply its own report_id.
+        return ApprovalTarget({**call.input, "report_id": report["report_id"], "report_title": report["title"]})
 
 
 class ToolInputError(ValueError):

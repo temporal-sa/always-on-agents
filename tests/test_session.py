@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from datetime import timedelta
 
 import pytest
@@ -9,6 +11,9 @@ from temporalio.client import WorkflowUpdateFailedError
 from temporalio.service import RPCError
 
 from always_on_agents import app, scheduling
+from always_on_agents.agent.messages import approval_digest
+from always_on_agents.agent.tools import ToolExecutor
+from always_on_agents.domain import ApprovalGrant, ToolCall
 
 from .conftest import assert_replays, eventually, running_workers
 
@@ -62,6 +67,47 @@ async def test_approval_must_match_what_was_shown(client, settings, store, worke
     reply = await eventually(lambda: _event(client, "s2", "assistant"))
     assert "did not share" in reply.text
     assert store.outbox("bob") == []
+
+
+async def test_approval_covers_the_report_that_was_shown(client, settings, store, workers):
+    store.upsert_report("r1", "zed", "Weekly briefing", "# The report the user approved")
+    await app.start_session(client, settings, "s-pin", "zed")
+    await app.send_session_message(client, "s-pin", "m1", SHARE)
+    approval = await eventually(lambda: _pending_approval(client, "s-pin"))
+    assert approval.input["report_id"] == "r1" and approval.input["report_title"] == "Weekly briefing"
+
+    # A background job writes a newer report while the approval waits.
+    await asyncio.sleep(0.01)
+    store.upsert_report("r2", "zed", "Private holdings", "# A newer report")
+    assert await app.decide_approval(client, "s-pin", approval.approval_id, approval.digest, True) == "approved"
+    await eventually(lambda: _event(client, "s-pin", "assistant"))
+
+    [share] = [m for m in store.outbox("zed") if m["channel"] == "share:bob@example.com"]
+    assert "The report the user approved" in share["body"]
+    assert "A newer report" not in share["body"]
+    await assert_replays(app.session_handle(client, "s-pin"))
+
+
+async def test_no_report_means_no_approval(client, settings, store, workers):
+    await app.start_session(client, settings, "s-none", "yuri")
+    await app.send_session_message(client, "s-none", "m1", SHARE)
+    reply = await eventually(lambda: _event(client, "s-none", "assistant"))
+    assert "no report to share" in reply.text
+    assert await _event(client, "s-none", "approval_requested") is None
+    assert store.outbox("yuri") == []
+
+
+async def test_share_retried_after_the_deadline_reports_the_earlier_send(store):
+    # The first attempt sent the report, then its worker died before Temporal recorded
+    # the result. The retry runs after the approval's deadline.
+    store.upsert_report("r1", "uma", "Weekly briefing", "# Weekly briefing")
+    shared = {"recipient": "bob@example.com", "report_id": "r1", "report_title": "Weekly briefing"}
+    grant = ApprovalGrant("session-x/turn-1/tu1", approval_digest("share_report", shared), "2000-01-01T00:00:00+00:00")
+    store.deliver(f"share:{grant.approval_id}", "uma", "share:bob@example.com", "# Weekly briefing")
+    call = ToolCall("share_report", shared, "tu1", "uma", "session-x/turn-1", grant)
+    result = await ToolExecutor(store, None, "unused").execute(call)
+    assert not result.is_error and json.loads(result.content)["duplicate"] is True
+    assert len(store.outbox("uma")) == 1
 
 
 async def test_expired_approval_triggers_cleanup(client, settings, store, workers):

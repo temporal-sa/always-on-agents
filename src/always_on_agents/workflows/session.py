@@ -302,6 +302,21 @@ class SessionWorkflow:
     # -- approvals ------------------------------------------------------------
 
     async def _approval_gate(self, call: ToolCall) -> ToolResult:
+        # Resolve what the action will act on before asking, so the digest covers it:
+        # for share_report, the exact report that will be sent, shown on the approval.
+        # agent(constraint): patched so sessions already waiting on an approval when this
+        # shipped still replay. Their approvals name no report, so share_report refuses them.
+        if workflow.patched("pin-approval-target"):
+            target = await workflow.execute_activity_method(
+                AgentActivities.pin_approval_target,
+                call,
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=TOOL_RETRY,
+                summary=f"resolve {call.name} for approval",
+            )
+            if target.error:
+                return ToolResult(call.tool_use_id, target.error, is_error=True)
+            call.input = target.input
         now = workflow.now()
         expires_at = now + timedelta(seconds=self._request.approval_timeout_seconds)
         approval = PendingApproval(

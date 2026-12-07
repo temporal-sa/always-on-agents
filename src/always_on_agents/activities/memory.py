@@ -12,10 +12,12 @@ import asyncio
 import json
 
 from temporalio import activity
+from temporalio.client import Client
 from temporalio.exceptions import ApplicationError
 
 from ..agent.messages import check_stop_reason, final_text
 from ..agent.prompts import MEMORY_OUTPUT_SCHEMA, MEMORY_SYSTEM
+from ..config import Settings
 from ..domain import ModelRequest, OperatorAlert, PrepareBatchInput, PreparedBatch, PublishResult
 from ..llm import ModelClient
 from ..store import AppStore, MemoryNote
@@ -26,9 +28,11 @@ MAX_NOTE_CHARS = 500
 
 
 class MemoryActivities:
-    def __init__(self, store: AppStore, model: ModelClient) -> None:
+    def __init__(self, store: AppStore, model: ModelClient, temporal: Client, settings: Settings) -> None:
         self._store = store
         self._model = model
+        self._temporal = temporal
+        self._settings = settings
 
     @activity.defn
     async def prepare_memory_batch(self, request: PrepareBatchInput) -> PreparedBatch:
@@ -87,6 +91,13 @@ class MemoryActivities:
         self._store.maybe_fail("publish_memory")  # e.g. the memory database is unavailable
         revision, covered, already = self._store.publish_batch(batch_id)
         return PublishResult(batch_id, revision, covered, already)
+
+    @activity.defn
+    async def request_flush(self, user_id: str) -> None:
+        """Ask the user's one consolidation Workflow to process what is pending."""
+        from ..app import flush_consolidation  # local import: app imports the Workflows
+
+        await flush_consolidation(self._temporal, self._settings, user_id)
 
     @activity.defn
     def notify_operator(self, alert: OperatorAlert) -> None:

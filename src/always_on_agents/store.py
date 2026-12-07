@@ -375,6 +375,10 @@ class AppStore:
             )
             return cur.rowcount == 1
 
+    def delivered(self, message_id: str) -> bool:
+        with self._conn() as conn:
+            return conn.execute("SELECT 1 FROM outbox WHERE message_id = ?", (message_id,)).fetchone() is not None
+
     def outbox(self, user_id: str | None = None) -> list[dict[str, Any]]:
         sql, args = "SELECT * FROM outbox", []
         if user_id:
