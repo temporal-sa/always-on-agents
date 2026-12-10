@@ -9,7 +9,7 @@ import pytest
 
 from always_on_agents import app
 from always_on_agents.domain import ConsolidationInput, ConsolidationOutcome
-from always_on_agents.store import StaleBatchError
+from always_on_agents.store import AppStore, InjectedFault, StaleBatchError
 from always_on_agents.workflows.memory import MemoryConsolidationWorkflow, consolidation_workflow_id
 
 from .conftest import assert_replays, eventually
@@ -43,6 +43,22 @@ async def test_batches_by_time(client, settings, store, workers):
     assert outcome.revisions_published == [1]
 
 
+async def test_flush_drains_every_batch_even_without_interaction_signals(client, settings, store, workers):
+    # A nightly/explicit flush can discover more saved input than one model
+    # pass accepts. Missing notifications must not strand the later batches.
+    for i in range(121):
+        store.record_interaction("backlog", "Keep the report concise.", f"backlog-{i:03d}")
+    store.set_fault("publish_memory", 1)
+    assert await app.consolidate_now(client, settings, "backlog")
+    handle = _handle(client, "backlog")
+    outcome = await handle.result()
+    assert outcome.revisions_published == [1, 2, 3]
+    assert store.unprocessed_count("backlog") == 0
+    assert len(store.ops("model_call")) == 3
+    assert len(store.ops("memory:publish_attempt")) == 4
+    await assert_replays(handle)
+
+
 async def test_publication_retries_from_saved_proposal(client, settings, store, workers):
     # The memory database is down for the first two publication attempts.
     store.set_fault("publish_memory", 2)
@@ -52,6 +68,27 @@ async def test_publication_retries_from_saved_proposal(client, settings, store, 
     assert len(store.ops("model_call")) == 1  # the paid model pass ran once
     assert [o["attempt"] for o in store.ops("memory:publish_attempt")] == [1, 2, 3]
     assert store.current_memory("carol")[0] == 1
+
+
+async def test_preparation_reuses_saved_proposal_after_lost_completion(client, settings, store, workers, monkeypatch):
+    save_proposal = AppStore.save_proposal
+    first_attempt = True
+
+    def save_then_fail(self, batch_id, notes):
+        nonlocal first_attempt
+        save_proposal(self, batch_id, notes)
+        if first_attempt:
+            first_attempt = False
+            raise InjectedFault("saved proposal, but preparation completion was not recorded")
+
+    monkeypatch.setattr(AppStore, "save_proposal", save_then_fail)
+    await app.record_interaction(client, store, settings, "saved-proposal", FEEDBACK, batch_size=1)
+    handle = _handle(client, "saved-proposal")
+    assert (await handle.result()).revisions_published == [1]
+    assert len(store.ops("model_call")) == 1
+    assert len(store.ops("memory:proposal_reused")) == 1
+    assert store.unprocessed_count("saved-proposal") == 0
+    await assert_replays(handle)
 
 
 async def test_exhausted_retries_wait_for_an_operator(client, settings, store, workers):

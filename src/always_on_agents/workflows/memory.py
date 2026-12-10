@@ -124,6 +124,7 @@ class MemoryConsolidationWorkflow:
             )
             self._flush = False
             covered = len(prepared.interaction_ids)
+            remaining = 0
             if covered:
                 result = await self._publish(prepared, request)
                 if result is None:
@@ -132,9 +133,12 @@ class MemoryConsolidationWorkflow:
                     self._flush = True
                     continue
                 self._published.append(result.revision)
+                remaining = result.remaining_interactions
+                if remaining:
+                    self._flush = True  # Drain stored backlog even if its signals were missed.
             # agent(invariant): _pending is only a hint counted from signals. The database's
             # unprocessed interactions are the truth, so an empty batch resets it to zero.
-            self._pending = max(0, self._pending - covered) if covered else 0
+            self._pending = max(0, self._pending - covered, remaining) if covered else 0
             self._first_pending_at = workflow.now() if self._pending else None
 
             if workflow.info().is_continue_as_new_suggested():

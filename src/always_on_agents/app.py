@@ -197,13 +197,7 @@ async def open_workspace(
 async def write_workspace_file(client: Client, store: AppStore, workspace_id: str, name: str, text: str) -> str:
     """Simulate the agent editing a scratch file in its workspace."""
     handle = client.get_workflow_handle(lease_workflow_id(workspace_id))
-    info = await handle.query(WorkspaceLeaseWorkflow.info)
-    if info["stage"] != "active":
-        raise RuntimeError(f"workspace {workspace_id} is {info['stage']}, not active")
-    path = store.vm_dir(info["vm_id"]) / name
-    path.write_text(text)
-    await handle.signal(WorkspaceLeaseWorkflow.touch)
-    return str(path)
+    return await handle.execute_update(WorkspaceLeaseWorkflow.write_file, args=[name, text])
 
 
 # -- sessions ----------------------------------------------------------------------
@@ -233,6 +227,7 @@ async def start_session(
         id=f"session-{session_id}",
         task_queue=settings.interactive_queue,
         id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
+        id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
     )
 
 

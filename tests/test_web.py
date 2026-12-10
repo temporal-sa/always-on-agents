@@ -14,11 +14,14 @@ import pytest
 
 from always_on_agents import app as agent_app
 from always_on_agents import scheduling
+from always_on_agents.agent.portfolio import example_snapshot
 from always_on_agents.domain import ConsolidationInput
 from always_on_agents.web.server import create_app
 from always_on_agents.workflows.memory import MemoryConsolidationWorkflow, consolidation_workflow_id
 
 from .conftest import eventually
+from .fake_model import FakeModel
+from .test_workspace import FAST
 
 
 @pytest.fixture
@@ -131,6 +134,63 @@ async def test_briefings_and_memory_are_read_only(http):
         assert response.status_code in (404, 405), path
 
 
+async def test_portfolio_view_reports_failed_analysis(http, client, settings, store, monkeypatch):
+    from temporalio.client import WorkflowFailureError
+    from temporalio.exceptions import ApplicationError
+
+    original = FakeModel.complete
+
+    async def fail_analysis(self, request):
+        if request.purpose == "portfolio":
+            raise ApplicationError("Analysis rejected", non_retryable=True)
+        return await original(self, request)
+
+    monkeypatch.setattr(FakeModel, "complete", fail_analysis)
+    await agent_app.ensure_pool(client, settings, FAST)
+    check = await agent_app.start_portfolio_check(client, settings, "web-failed", "web-failed-check")
+    with pytest.raises(WorkflowFailureError):
+        await check.result()
+    view = await _json(http, "GET", "/api/users/web-failed/portfolio")
+    assert view["checks"][0]["finding"] is None
+    assert view["checks"][0]["execution"]["status"] == "FAILED"
+    assert store.outbox("web-failed") == []
+
+
+async def test_portfolio_view_separates_saved_finding_cleanup_and_delivery(http, client, settings, store):
+    user = "web-independent"
+    store.set_portfolio_source(user, example_snapshot("urgent"))
+    store.set_fault("snapshot_workspace", 100)
+    store.set_fault("deliver", 100)
+    await agent_app.ensure_pool(client, settings, FAST)
+    check = await agent_app.start_portfolio_check(client, settings, user, "web-independent-check")
+
+    async def retrying_delivery():
+        view = await _json(http, "GET", f"/api/users/{user}/portfolio")
+        if not view["checks"]:
+            return None
+        entry = view["checks"][0]
+        return entry if entry.get("alert_delivery", {}).get("retrying") else None
+
+    entry = await eventually(retrying_delivery)
+    assert entry["finding"]["urgency"] == "urgent"
+    assert entry["execution"]["status"] == "RUNNING"
+    assert entry["execution"]["pending"][0]["activity"] == "snapshot_workspace"
+    assert entry["alert_delivery"]["status"] == "RUNNING"
+    assert store.outbox(user) == []
+    await check.terminate()
+    await client.get_workflow_handle(entry["alert_delivery"]["workflow_id"]).terminate()
+    entry = (await _json(http, "GET", f"/api/users/{user}/portfolio"))["checks"][0]
+    assert entry["execution"]["status"] == "TERMINATED"
+    assert entry["finding"]["urgency"] == "urgent"  # failed cleanup does not erase saved work
+    assert entry["alert_delivery"]["status"] == "TERMINATED"
+
+
+async def test_portfolio_view_marks_missing_execution_history_unknown(http, store):
+    store.pin_portfolio_check("history-no-longer-retained", "web-old", {"snapshot": example_snapshot()})
+    entry = (await _json(http, "GET", "/api/users/web-old/portfolio"))["checks"][0]
+    assert entry["execution"]["status"] == "UNKNOWN"
+
+
 async def test_session_approval_and_stream_resume(http, store):
     store.upsert_report("r1", "web-carol", "Weekly briefing", "# Weekly briefing")
     session = await _json(http, "POST", "/api/sessions", json={"user": "web-carol", "session_id": "web-carol-s1"})
@@ -199,6 +259,33 @@ async def test_memory_view(http, client, store, settings):
     memory = await eventually(published)
     assert memory["notes"][0]["text"] == "User preference: Lead with decisions."
     assert memory["workflow"]["status"] == "COMPLETED"
+    assert memory["workflow"]["published_revisions"] == [1]
+
+
+async def test_memory_view_distinguishes_noop_and_interrupted_publication(http, client, settings, store):
+    noop = await client.start_workflow(
+        MemoryConsolidationWorkflow.run,
+        ConsolidationInput(user_id="web-noop", flush_now=True),
+        id=consolidation_workflow_id("web-noop"),
+        task_queue=settings.background_queue,
+    )
+    await noop.result()
+    memory = await _json(http, "GET", "/api/users/web-noop/memory")
+    assert memory["workflow"]["status"] == "COMPLETED"
+    assert memory["workflow"]["published_revisions"] == []
+
+    store.record_interaction("web-interrupted", "Lead with decisions.", "web-interrupted-ix")
+    waiting = await client.start_workflow(
+        MemoryConsolidationWorkflow.run,
+        ConsolidationInput(user_id="web-interrupted", pending_count=1),
+        id=consolidation_workflow_id("web-interrupted"),
+        task_queue=settings.background_queue,
+    )
+    await waiting.terminate()
+    memory = await _json(http, "GET", "/api/users/web-interrupted/memory")
+    assert memory["workflow"]["status"] == "TERMINATED"
+    assert "published_revisions" not in memory["workflow"]
+    assert memory["revision"] == 0 and memory["unprocessed"] == 1
 
 
 async def test_stuck_publication_is_retried_from_its_alert(http, client, store, settings):

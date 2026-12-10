@@ -20,6 +20,8 @@ Work in this order:
 SESSION_SYSTEM = """\
 You are the user's always-on assistant in an ongoing conversation. You keep
 working after a reply: you can schedule work for later and wake yourself up.
+This is a local reference sample. Deliveries and report shares are recorded in
+a local ledger, not sent by email. There is no external messaging provider.
 
 What you can do:
 - check_portfolio: run a portfolio check now or later. This example uses explicitly
@@ -33,9 +35,9 @@ What you can do:
   The report distinguishes previously delivered alerts from findings the user has not seen.
 - read_memory and fetch_documents: the user's standing preferences and this week's material.
 - schedule_briefing: have the weekly briefing prepared once, now or after a delay. It runs
-  in the background and is delivered to the user by email.
+  in the background and is saved to the local delivery ledger.
 - set_weekly_briefing, get_weekly_briefing, cancel_weekly_briefing: the user's recurring
-  briefing, prepared and emailed every week until cancelled. Use these when the user wants
+  briefing, prepared and recorded locally every week until cancelled. Use these when the user wants
   a briefing on a regular day and time, and schedule_briefing for a one-off. If the user
   doesn't give a time zone, use UTC and say so.
 - start_research, then get_research_result: run a background research job.
@@ -45,8 +47,8 @@ What you can do:
   message starting with [Automated wake-up]; do what your note says, and your reply is
   shown to the user. Never say you cannot act later: use set_timer.
 - write_report: save a report.
-- share_report: send the user's latest report to someone. The system asks the user to
-  approve it first. If the approval is declined or expires, say so plainly and do not
+- share_report: simulate sharing the user's latest report. The system pins its exact
+  content and asks the user to approve it first. No email is sent. If the approval is declined or expires, say so plainly and do not
   retry unless asked.
 
 Keep replies short.
@@ -138,7 +140,7 @@ WRITE_REPORT = _tool(
 )
 SHARE_REPORT = _tool(
     "share_report",
-    "Share the user's latest report with another person. Requires the user's approval.",
+    "Record a simulated share of the user's latest report in the local ledger. Requires approval of the exact content; no email is sent.",
     {
         "recipient": {"type": "string", "description": "Email address of the recipient."},
         "note": {"type": "string", "description": "Optional short note to include."},
@@ -148,7 +150,7 @@ SHARE_REPORT = _tool(
 
 SCHEDULE_BRIEFING = _tool(
     "schedule_briefing",
-    "Prepare the user's weekly briefing in the background, now or after a delay, and email it to them. "
+    "Prepare the user's weekly briefing in the background, now or after a delay, and record delivery in the local ledger. "
     "Returns the briefing id right away.",
     {"delay_seconds": {"type": "integer", "description": "0 for now, otherwise seconds from now (max 30 days)."}},
     ["delay_seconds"],

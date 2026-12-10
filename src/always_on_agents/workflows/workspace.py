@@ -38,6 +38,7 @@ from typing import Any
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from ..activities.workspace import WorkspaceActivities
@@ -252,6 +253,34 @@ class WorkspaceLeaseWorkflow:
         self._vm_id: str | None = None
         self._touched = False
         self._done = False
+        self._writing = False
+
+    @workflow.update
+    async def write_file(self, name: str, text: str) -> str:
+        """Keep an accepted edit inside the lease until its file is saved."""
+        self._touched = True
+        await workflow.wait_condition(lambda: not self._writing)
+        self._writing = True
+        update = workflow.current_update_info()
+        assert update is not None and self._vm_id is not None
+        try:
+            return await workflow.execute_activity_method(
+                WorkspaceActivities.write_workspace_file,
+                args=[self._vm_id, name, text, f"{workflow.info().run_id}/{update.id}"],
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=PROVIDER_RETRY,
+                summary=f"write workspace file: {name}",
+            )
+        finally:
+            self._writing = False
+            self._touched = True
+
+    @write_file.validator
+    def _validate_write(self, name: str, text: str) -> None:
+        if self._stage != "active":
+            raise ApplicationError(f"workspace is {self._stage}, not active")
+        if not name or name in (".", "..") or "/" in name or "\\" in name:
+            raise ApplicationError("file name must be a plain name like notes.md")
 
     @workflow.signal
     def touch(self) -> None:
@@ -302,6 +331,9 @@ class WorkspaceLeaseWorkflow:
         # agent(invariant): keep this order. Releasing first lets the pool wipe the VM
         # before its files are saved.
         self._stage = "saving"
+        # Stop accepting new edits, then let every previously accepted edit
+        # finish before taking the snapshot that permits compute release.
+        await workflow.wait_condition(workflow.all_handlers_finished)
         snapshot_id = f"{request.workspace_id}-{workflow.info().run_id[:8]}"
         saved = await workflow.execute_activity_method(
             WorkspaceActivities.snapshot_workspace,

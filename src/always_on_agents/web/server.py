@@ -44,8 +44,9 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from .. import app as agent_app
 from .. import scheduling
+from ..agent.portfolio import alert_message_id
 from ..config import Settings, load_dotenv
-from ..domain import PoolConfig, TurnOutcome
+from ..domain import ConsolidationOutcome, PoolConfig, TurnOutcome
 from ..store import AppStore
 from ..worker import connect
 from ..workflows.memory import PUBLICATION_FAILED, MemoryConsolidationWorkflow, batch_run, consolidation_workflow_id
@@ -137,6 +138,22 @@ async def _not_found_ok(coro: Any) -> Any:
         raise
 
 
+async def _execution_state(client: Client, workflow_id: str) -> dict[str, Any]:
+    """Describe durable execution even when no Worker is available to answer queries."""
+    desc = await _not_found_ok(client.get_workflow_handle(workflow_id).describe())
+    if desc is None:
+        return {"status": "UNKNOWN", "pending": [], "retrying": False}
+    pending = [
+        {"activity": item.activity_type.name, "attempt": item.attempt}
+        for item in desc.raw_description.pending_activities
+    ]
+    return {
+        "status": desc.status.name,
+        "pending": pending,
+        "retrying": any(item["attempt"] > 1 for item in pending),
+    }
+
+
 # -- app ---------------------------------------------------------------------------------
 
 
@@ -190,7 +207,20 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
             asyncio.to_thread(store.portfolio_checks, user, 30),
             scheduling.describe_portfolio_schedules(tc(), user),
         )
-        return {"source": source, "checks": checks, "schedules": schedules}
+
+        async def describe_check(check: dict[str, Any]) -> dict[str, Any]:
+            check["execution"] = await _execution_state(tc(), check["check_id"])
+            finding = check["finding"]
+            if finding and finding["urgency"] == "urgent":
+                job_id = f"delivery-{alert_message_id(user, check['context']['snapshot'])}"
+                check["alert_delivery"] = {"workflow_id": job_id, **await _execution_state(tc(), job_id)}
+            return check
+
+        return {
+            "source": source,
+            "checks": list(await asyncio.gather(*(describe_check(c) for c in checks))),
+            "schedules": schedules,
+        }
 
     @api.get("/api/users/{user}/turns")
     async def turns(user: str) -> list[dict[str, Any]]:
@@ -262,13 +292,17 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
         _check_id(user, "user")
         revision, notes = await asyncio.to_thread(store.current_memory, user)
         unprocessed = await asyncio.to_thread(store.unprocessed_count, user)
-        handle = tc().get_workflow_handle(consolidation_workflow_id(user))
+        handle = tc().get_workflow_handle(consolidation_workflow_id(user), result_type=ConsolidationOutcome)
         desc = await _not_found_ok(handle.describe())
         workflow = None
         if desc is not None:
             workflow = {"status": desc.status.name, "run_id": desc.run_id}
             if desc.status == WorkflowExecutionStatus.RUNNING:
-                workflow["state"] = await handle.query(MemoryConsolidationWorkflow.status)
+                workflow["state"] = await handle.query(
+                    MemoryConsolidationWorkflow.status, rpc_timeout=timedelta(seconds=3)
+                )
+            elif desc.status == WorkflowExecutionStatus.COMPLETED:
+                workflow["published_revisions"] = (await handle.result()).revisions_published
         return {
             "revision": revision,
             "notes": [n.__dict__ for n in notes],

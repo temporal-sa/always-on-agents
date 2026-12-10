@@ -71,6 +71,9 @@ CREATE TABLE IF NOT EXISTS snapshots (
     snapshot_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, vm_id TEXT NOT NULL,
     files INTEGER NOT NULL, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workspace_writes (
+    operation_id TEXT PRIMARY KEY, vm_id TEXT NOT NULL, name TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS portfolio_sources (
     user_id TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL
 );
@@ -231,6 +234,15 @@ class AppStore:
             return 0, []
         return row["revision"], [MemoryNote(**n) for n in json.loads(row["notes_json"])]
 
+    def unprocessed_count_for_batch(self, batch_id: str) -> int:
+        """Remaining source interactions for the user whose batch just published."""
+        with self._conn() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM interactions AS i JOIN memory_batches AS b ON i.user_id = b.user_id"
+                " WHERE b.batch_id = ? AND i.batch_id IS NULL",
+                (batch_id,),
+            ).fetchone()[0]
+
     def create_or_load_batch(self, batch_id: str, user_id: str, max_interactions: int) -> dict[str, Any]:
         """Create a batch record under a stable ID, or reload it on retry.
 
@@ -261,7 +273,8 @@ class AppStore:
                 row = conn.execute("SELECT * FROM memory_batches WHERE batch_id = ?", (batch_id,)).fetchone()
         batch = dict(row)
         batch["interaction_ids"] = json.loads(batch.pop("interaction_ids_json"))
-        batch["proposal"] = json.loads(batch["proposal_json"]) if batch.pop("proposal_json") else None
+        proposal = batch.pop("proposal_json")
+        batch["proposal"] = json.loads(proposal) if proposal else None
         return batch
 
     def interactions(self, ids: list[str]) -> list[dict[str, Any]]:
@@ -567,6 +580,22 @@ class AppStore:
     def wipe_vm(self, vm_id: str) -> None:
         shutil.rmtree(self.vm_dir(vm_id), ignore_errors=True)
         self.vm_dir(vm_id).mkdir(parents=True, exist_ok=True)
+
+    def write_workspace_file(self, vm_id: str, name: str, text: str, operation_id: str) -> str:
+        """Write once per accepted lease Update, even after an unrecorded completion."""
+        root = self.vm_dir(vm_id).resolve()
+        path = (root / name).resolve()
+        if not name or path.parent != root or name in (".", ".."):
+            raise ValueError("file name must stay inside the workspace")
+        with self._tx() as conn:
+            done = conn.execute("SELECT 1 FROM workspace_writes WHERE operation_id = ?", (operation_id,)).fetchone()
+            if done is None:
+                path.write_text(text)
+                conn.execute(
+                    "INSERT INTO workspace_writes (operation_id, vm_id, name) VALUES (?, ?, ?)",
+                    (operation_id, vm_id, name),
+                )
+        return str(path)
 
     # -- snapshot storage ---------------------------------------------------
 

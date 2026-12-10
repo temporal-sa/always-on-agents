@@ -89,7 +89,7 @@ class ToolExecutor:
                 "briefing_id": f"briefing-{call.user_id}-{due}",
                 "starts_in_seconds": delay,
                 "already_submitted": not submitted,
-                "delivery": "emailed to the user when it is ready",
+                "delivery": "saved to the local delivery ledger when it is ready; no email is sent",
             }
         )
 
@@ -266,15 +266,26 @@ class ToolExecutor:
         if datetime.now(UTC) > datetime.fromisoformat(grant.expires_at):
             raise ToolInputError("the approval expired before the action ran")
         recipient = str(call.input.get("recipient", ""))
-        report = await asyncio.to_thread(self._store.latest_report, call.user_id)
-        if report is None:
-            raise ToolInputError("there is no report to share yet")
+        report = call.input.get("report")
+        if (
+            not isinstance(report, dict)
+            or report.get("user_id") != call.user_id
+            or not all(isinstance(report.get(key), str) for key in ("report_id", "title", "body"))
+        ):
+            raise ToolInputError("the approval must include the exact report content; request a new approval")
         body = f"{call.input.get('note', '')}\n\n{report['body']}".strip()
         # The approval id is the idempotency key: one approval, at most one send.
         sent = await asyncio.to_thread(
             self._store.deliver, f"share:{grant.approval_id}", call.user_id, f"share:{recipient}", body
         )
-        return json.dumps({"shared_with": recipient, "report_id": report["report_id"], "duplicate": not sent})
+        return json.dumps(
+            {
+                "shared_with": recipient,
+                "report_id": report["report_id"],
+                "duplicate": not sent,
+                "delivery": "local ledger only; no email sent",
+            }
+        )
 
 
 class ToolInputError(ValueError):

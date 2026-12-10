@@ -45,11 +45,13 @@ restarting the worker.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timedelta
 from typing import Any
 
 from temporalio import workflow
+from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
@@ -98,6 +100,7 @@ class SessionWorkflow:
         self._queue: list[dict[str, str]] = list(state.queued)
         self._turns = state.turns
         self._joined: list[dict[str, Any]] = []
+        self._recordings: list[asyncio.Task[None]] = []
         self._approvals: dict[str, PendingApproval] = {}
         self._timers: dict[str, PendingTimer] = {t.timer_id: t for t in state.timers}
         self._turn_running = False
@@ -116,13 +119,33 @@ class SessionWorkflow:
         if message.client_message_id in self._seen:
             return MessageAccepted(message.client_message_id, "duplicate")
         self._seen[message.client_message_id] = None
+        record_on_accept = workflow.patched("session-record-every-accepted-message")
         if self._turn_running and message.mode == "auto":
-            self._joined.append({"type": "text", "text": message.text})
+            self._joined.append({"type": "text", "text": message.text, "recorded": record_on_accept})
             disposition = "joined"
         else:
             disposition = "started" if not self._turn_running and not self._queue else "queued"
-            self._queue.append({"message_id": message.client_message_id, "text": message.text})
+            queued = {"message_id": message.client_message_id, "text": message.text}
+            if record_on_accept:
+                queued["recorded"] = "true"
+            self._queue.append(queued)
         self._emit("message_accepted", message.text, message_id=message.client_message_id, disposition=disposition)
+        if record_on_accept:
+            self._recordings.append(
+                workflow.start_activity_method(
+                    AgentActivities.record_interaction,
+                    InteractionRecord(
+                        self._request.user_id,
+                        f"{workflow.info().workflow_id}/message-{message.client_message_id}",
+                        message.text,
+                    ),
+                    start_to_close_timeout=timedelta(seconds=30),
+                    retry_policy=RetryPolicy(
+                        initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=30)
+                    ),
+                    summary="record accepted message for memory",
+                )
+            )
         return MessageAccepted(message.client_message_id, disposition)
 
     @send_message.validator
@@ -211,11 +234,16 @@ class SessionWorkflow:
                 self._closed = True
                 self._emit("session_closed", "Closed after being idle.")
             if not self._queue:
+                await self._finish_recordings()
+                if self._queue:
+                    continue  # A timer was accepted while memory writes finished.
                 break  # closed and nothing left to do
             await self._run_turn(self._queue.pop(0))
             if workflow.info().is_continue_as_new_suggested():
+                await self._finish_recordings()
                 await workflow.wait_condition(workflow.all_handlers_finished)
                 workflow.continue_as_new(SessionInput(**{**request.__dict__, "state": self._snapshot()}))
+        await self._finish_recordings()
         await workflow.wait_condition(workflow.all_handlers_finished)
         return "closed"
 
@@ -227,7 +255,7 @@ class SessionWorkflow:
         checkpoint = len(self._messages)
         self._messages.append({"role": "user", "content": queued["text"]})
         remember = None
-        if queued.get("kind", "user") == "user":
+        if queued.get("kind", "user") == "user" and queued.get("recorded") != "true":
             # Runs alongside the turn; memory never holds up a reply.
             # agent(invariant): awaited in the finally block below. An Activity still pending
             # when the run closes or continues as new may never run.
@@ -265,10 +293,14 @@ class SessionWorkflow:
                 except ActivityError as err:
                     workflow.logger.warning("could not record %s for memory: %s", turn_id, err.cause)
             self._turn_running = False
+            late_recorded = all(item.get("recorded") for item in self._joined)
             late = self._drain_joined()
             if late:
                 # Joined after the turn's last model call: answer them next.
-                self._queue.insert(0, {"message_id": f"{turn_id}-late", "text": "\n".join(b["text"] for b in late)})
+                queued_late = {"message_id": f"{turn_id}-late", "text": "\n".join(b["text"] for b in late)}
+                if late_recorded:
+                    queued_late["recorded"] = "true"
+                self._queue.insert(0, queued_late)
 
     # -- timers ---------------------------------------------------------------
 
@@ -302,6 +334,19 @@ class SessionWorkflow:
     # -- approvals ------------------------------------------------------------
 
     async def _approval_gate(self, call: ToolCall) -> ToolResult:
+        if call.name == "share_report" and workflow.patched("pin-approved-report-content"):
+            report = await workflow.execute_activity_method(
+                AgentActivities.prepare_report_share,
+                self._request.user_id,
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=TOOL_RETRY,
+                summary="pin report for approval",
+            )
+            if report is None:
+                return ToolResult(call.tool_use_id, "There is no report to share yet.", True)
+            # Include the content in the displayed parameters and digest. A
+            # report ID alone would still allow an edit under the same ID.
+            call.input = {**call.input, "report": report}
         now = workflow.now()
         expires_at = now + timedelta(seconds=self._request.approval_timeout_seconds)
         approval = PendingApproval(
@@ -352,7 +397,14 @@ class SessionWorkflow:
 
     def _drain_joined(self) -> list[dict[str, Any]]:
         joined, self._joined = self._joined, []
-        return joined
+        return [{"type": "text", "text": item["text"]} for item in joined]
+
+    async def _finish_recordings(self) -> None:
+        # Accepted messages outlive the turn they joined. Drain newly accepted
+        # writes too before closing or carrying state into another run.
+        while self._recordings:
+            recordings, self._recordings = self._recordings, []
+            await asyncio.gather(*recordings)
 
     def _emit(self, kind: str, text: str, **data: Any) -> None:
         self._events.append(SessionEvent(seq=self._next_seq, kind=kind, text=text, data=data))
