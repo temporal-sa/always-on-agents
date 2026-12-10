@@ -168,7 +168,7 @@ SET_TIMER = _tool(
 
 SET_WEEKLY_BRIEFING = _tool(
     "set_weekly_briefing",
-    "Create the user's recurring weekly briefing, or move it to a new day and time. It is prepared and emailed "
+    "Create the user's recurring weekly briefing, or move it to a new day and time. It is prepared and recorded in the local outbox "
     "every week until cancelled. Returns when it runs and the next run times.",
     {
         "day_of_week": {"type": "string", "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]},

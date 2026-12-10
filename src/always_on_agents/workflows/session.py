@@ -101,6 +101,7 @@ class SessionWorkflow:
         self._turns = state.turns
         self._joined: list[dict[str, Any]] = []
         self._recordings: list[asyncio.Task[None]] = []
+        self._recording_tail: asyncio.Future[Any] | None = None
         self._approvals: dict[str, PendingApproval] = {}
         self._timers: dict[str, PendingTimer] = {t.timer_id: t for t in state.timers}
         self._turn_running = False
@@ -131,21 +132,21 @@ class SessionWorkflow:
             self._queue.append(queued)
         self._emit("message_accepted", message.text, message_id=message.client_message_id, disposition=disposition)
         if record_on_accept:
-            self._recordings.append(
-                workflow.start_activity_method(
-                    AgentActivities.record_interaction,
-                    InteractionRecord(
-                        self._request.user_id,
-                        f"{workflow.info().workflow_id}/message-{message.client_message_id}",
-                        message.text,
-                    ),
-                    start_to_close_timeout=timedelta(seconds=30),
-                    retry_policy=RetryPolicy(
-                        initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=30)
-                    ),
-                    summary="record accepted message for memory",
-                )
+            record = InteractionRecord(
+                self._request.user_id,
+                f"{workflow.info().workflow_id}/message-{message.client_message_id}",
+                message.text,
             )
+            if workflow.patched("session-record-in-acceptance-order"):
+                recording = asyncio.create_task(self._record_after(self._recording_tail, record))
+                self._recording_tail = recording
+            else:
+                # Replay the concurrent starts from the earlier implementation.
+                recording = self._start_recording(record)
+                self._recording_tail = (
+                    asyncio.gather(self._recording_tail, recording) if self._recording_tail else recording
+                )
+            self._recordings.append(recording)
         return MessageAccepted(message.client_message_id, disposition)
 
     @send_message.validator
@@ -405,6 +406,22 @@ class SessionWorkflow:
         while self._recordings:
             recordings, self._recordings = self._recordings, []
             await asyncio.gather(*recordings)
+
+    async def _record_after(self, previous: asyncio.Future[Any] | None, record: InteractionRecord) -> None:
+        # A retried earlier write must finish before a later correction enters
+        # consolidation. Waiting here leaves message acceptance and turns free.
+        if previous is not None:
+            await previous
+        await self._start_recording(record)
+
+    def _start_recording(self, record: InteractionRecord) -> asyncio.Task[None]:
+        return workflow.start_activity_method(
+            AgentActivities.record_interaction,
+            record,
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=30)),
+            summary="record accepted message for memory",
+        )
 
     def _emit(self, kind: str, text: str, **data: Any) -> None:
         self._events.append(SessionEvent(seq=self._next_seq, kind=kind, text=text, data=data))

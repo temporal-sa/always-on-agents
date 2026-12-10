@@ -11,8 +11,9 @@ from temporalio.client import WorkflowUpdateFailedError
 from temporalio.service import RPCError
 
 from always_on_agents import app, scheduling
+from always_on_agents.activities import agent as agent_activities
 from always_on_agents.domain import WakeUp
-from always_on_agents.store import AppStore
+from always_on_agents.store import AppStore, InjectedFault
 
 from .conftest import assert_replays, eventually, running_workers
 from .fake_model import FakeModel
@@ -150,6 +151,63 @@ async def test_joined_preferences_are_remembered_once_even_before_approval(clien
         ids[1]: preferences["m2"],
         ids[2]: preferences["m3"],
     }
+    assert store.unprocessed_count(user_id) == 0
+    await assert_replays(handle)
+
+
+async def test_memory_records_messages_in_acceptance_order_without_blocking_turns(
+    client, settings, store, workers, monkeypatch
+):
+    user_id, session_id = "ordered-memory", "ordered-memory"
+    first_started, resume_first = threading.Event(), threading.Event()
+    record_interaction = AppStore.record_interaction
+    inserted: list[str] = []
+    first_attempt = True
+    original = SHARE + ". For future reports, lead with updates."
+    correction = "Actually, lead with decisions instead of updates."
+
+    def delay_first_write(self, user_id, text, interaction_id=None):
+        nonlocal first_attempt
+        if text == original and first_attempt:
+            first_attempt = False
+            first_started.set()
+            assert resume_first.wait(10), "test did not release the first memory write"
+            raise InjectedFault("retry the earlier source interaction")
+        result = record_interaction(self, user_id, text, interaction_id)
+        inserted.append(text)
+        return result
+
+    monkeypatch.setattr(AppStore, "record_interaction", delay_first_write)
+    # Equal timestamps still use insertion order, even when the IDs sort in reverse.
+    monkeypatch.setattr("always_on_agents.store.now_iso", lambda: "2026-01-01T00:00:00.000+00:00")
+    monkeypatch.setattr(agent_activities, "CHAT_MEMORY_BATCH_SIZE", 1)
+    store.upsert_report("ordered-report", user_id, "Weekly report", "# Weekly report")
+    await app.start_session(client, settings, session_id, user_id)
+    handle = app.session_handle(client, session_id)
+    try:
+        assert (await app.send_session_message(client, session_id, "z-original", original)).disposition == "started"
+        assert await asyncio.to_thread(first_started.wait, 5)
+        approval = await eventually(lambda: _pending_approval(client, session_id))
+        assert (await app.send_session_message(client, session_id, "a-correction", correction)).disposition == "joined"
+        await app.decide_approval(client, session_id, approval.approval_id, approval.digest, False)
+        reply = await eventually(lambda: _event(client, session_id, "assistant"))
+        assert correction in reply.text  # The turn progressed while memory was unavailable.
+        assert inserted == []
+        assert store.unprocessed_count(user_id) == 0
+        assert store.current_memory(user_id)[0] == 0
+        await handle.signal("close")
+    finally:
+        resume_first.set()
+
+    await handle.result()  # Closing waits for the first retry and then the correction.
+    assert inserted == [original, correction]
+
+    async def both_remembered():
+        _, notes = store.current_memory(user_id)
+        texts = [n.text for n in notes]
+        return texts if texts == [f"User preference: {original}", f"User preference: {correction}"] else None
+
+    assert await eventually(both_remembered)
     assert store.unprocessed_count(user_id) == 0
     await assert_replays(handle)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import timedelta
 
 import pytest
@@ -56,6 +57,48 @@ async def test_flush_drains_every_batch_even_without_interaction_signals(client,
     assert store.unprocessed_count("backlog") == 0
     assert len(store.ops("model_call")) == 3
     assert len(store.ops("memory:publish_attempt")) == 4
+    await assert_replays(handle)
+
+
+@pytest.mark.parametrize("boundary", ["empty_preparation", "publication_count"])
+async def test_flush_does_not_drop_a_notification_arriving_during_a_batch(
+    client, settings, store, workers, monkeypatch, boundary
+):
+    user_id = f"late-{boundary}"
+    sampled, resume = threading.Event(), threading.Event()
+    if boundary == "empty_preparation":
+        method = "create_or_load_batch"
+        seeded_revisions = []
+    else:
+        store.record_interaction(user_id, "Keep it brief.", "existing-interaction")
+        method = "unprocessed_count_for_batch"
+        seeded_revisions = [1]
+    original = getattr(AppStore, method)
+
+    def pause_after_read(self, *args):
+        result = original(self, *args)
+        if not sampled.is_set():
+            sampled.set()
+            assert resume.wait(10), "test did not release the Activity"
+        return result
+
+    monkeypatch.setattr(AppStore, method, pause_after_read)
+    try:
+        assert await app.consolidate_now(client, settings, user_id)
+        assert await asyncio.to_thread(sampled.wait, 5)
+        await app.record_interaction(client, store, settings, user_id, FEEDBACK)
+
+        async def signaled():
+            status = await _handle(client, user_id).query(MemoryConsolidationWorkflow.status)
+            return status["pending"] == 1
+
+        await eventually(signaled)
+    finally:
+        resume.set()
+
+    handle = _handle(client, user_id)
+    assert (await handle.result()).revisions_published == [*seeded_revisions, len(seeded_revisions) + 1]
+    assert store.unprocessed_count(user_id) == 0
     await assert_replays(handle)
 
 

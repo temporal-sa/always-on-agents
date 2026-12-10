@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
@@ -22,7 +22,7 @@ from temporalio.common import WorkflowIDConflictPolicy
 
 from ..config import Settings
 from ..domain import ResearchInput, ResearchOutcome, ToolCall, ToolResult
-from ..store import AppStore
+from ..store import AppStore, DeliveryRejectedError
 from .messages import approval_digest
 from .prompts import MAX_DELAY_SECONDS
 from .sample_data import DOCUMENTS
@@ -257,14 +257,13 @@ class ToolExecutor:
 
     async def _tool_share_report(self, call: ToolCall) -> str:
         # Authorization is checked when the action executes, not only when the
-        # approval was given: right action, exact parameters, still in time.
+        # approval was given: right action and exact parameters. The provider
+        # reconciles a recorded effect before enforcing the deadline for new sends.
         grant = call.approval
         if grant is None:
             raise ToolInputError("share_report requires an approval")
         if grant.digest != approval_digest(call.name, call.input):
             raise ToolInputError("the approval does not cover these parameters")
-        if datetime.now(UTC) > datetime.fromisoformat(grant.expires_at):
-            raise ToolInputError("the approval expired before the action ran")
         recipient = str(call.input.get("recipient", ""))
         report = call.input.get("report")
         if (
@@ -275,9 +274,17 @@ class ToolExecutor:
             raise ToolInputError("the approval must include the exact report content; request a new approval")
         body = f"{call.input.get('note', '')}\n\n{report['body']}".strip()
         # The approval id is the idempotency key: one approval, at most one send.
-        sent = await asyncio.to_thread(
-            self._store.deliver, f"share:{grant.approval_id}", call.user_id, f"share:{recipient}", body
-        )
+        try:
+            sent = await asyncio.to_thread(
+                self._store.deliver,
+                f"share:{grant.approval_id}",
+                call.user_id,
+                f"share:{recipient}",
+                body,
+                expires_at=grant.expires_at,
+            )
+        except DeliveryRejectedError as err:
+            raise ToolInputError(str(err)) from err
         return json.dumps(
             {
                 "shared_with": recipient,
