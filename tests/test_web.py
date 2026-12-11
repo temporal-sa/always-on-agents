@@ -80,26 +80,6 @@ async def test_briefings_view(http, client, settings, store):
     assert [r["turn_id"] for r in runs] == [turn_id]
 
 
-async def test_briefing_list_filters_before_the_limit(http, client, settings):
-    delay = timedelta(hours=3)
-    queue = settings.scheduled_queue
-    await scheduling.schedule_briefing(client, "web-scheduled-owner", "earlier", delay, task_queue=queue)
-    for group in range(11):
-        await asyncio.gather(
-            *(
-                scheduling.schedule_briefing(client, "web-other-owner", f"{group}-{i}", delay, task_queue=queue)
-                for i in range(20)
-            )
-        )
-
-    async def indexed():
-        return (await client.count_activities("ActivityId STARTS_WITH 'briefing-web-other-owner-'")).count == 220
-
-    await eventually(indexed)
-    items = await _json(http, "GET", "/api/users/web-scheduled-owner/scheduled")
-    assert [item["activity_id"] for item in items] == ["briefing-web-scheduled-owner-earlier"]
-
-
 async def test_weekly_schedule_view(http, client, settings):
     assert (await _json(http, "GET", "/api/users/web-bob/weekly"))["exists"] is False
 

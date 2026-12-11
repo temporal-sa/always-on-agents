@@ -1,4 +1,4 @@
-# Always-on agents on Temporal: a reference implementation
+# Always-on agents on Temporal
 
 This is a runnable companion to *The Durable Execution behind always-on agents*.
 It follows the article's portfolio assistant: check every hour, keep routine
@@ -7,14 +7,215 @@ run analysis code in a workspace, save files before releasing compute, and
 read the preferences remembered from earlier conversations.
 
 The holdings and quotes are synthetic. The configured model interprets the
-calculated changes; the application owns scheduling, storage, delivery policy,
-and permissions. SQLite and local folders stand in for a database, email
-provider, VMs, and snapshot storage. Temporal is a real server, running the
-same Workflows and Activities used by the tests.
+calculated changes. The application decides when to schedule work, deliver
+findings, and ask for approval. SQLite and local folders provide the demo's
+storage, outbox, VMs, and snapshots. Temporal coordinates the Workflows and
+Activities.
 
 The agent runs on Claude (`claude-opus-5-5`) by default, so you need a Claude
 API key or an `ant auth login` sign-in to run it. It can also run on Claude
 through Amazon Bedrock, or on OpenAI models (see [Model providers](#model-providers)).
+
+[Quickstart](#quickstart) · [Architecture](#architecture) · [Recovery drills](#recovery-drills)
+
+## Quickstart
+
+Install Python 3.12+, [uv](https://docs.astral.sh/uv/), and the
+[Temporal CLI](https://docs.temporal.io/cli). The sample uses Standalone
+Activities. The quickstart was verified with Temporal CLI 1.9.1.
+
+Clone the repository and install its locked dependencies.
+
+```bash
+git clone https://github.com/temporal-sa/always-on-agents.git
+cd always-on-agents
+uv sync --locked
+```
+
+For Claude, install the `ant` CLI and run `ant auth login`. Complete sign-in
+in your browser and select a Claude Console workspace with access to the
+configured model. [Claude CLI setup](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)
+
+If you use an API key, copy `.env.example` to `.env` and add
+`ANTHROPIC_API_KEY` there. See [Model providers](#model-providers) for Bedrock
+and OpenAI configuration.
+
+Start these commands in three terminals from the repository root.
+
+```bash
+temporal server start-dev
+```
+
+```bash
+uv run agent-worker
+```
+
+```bash
+uv run agent-web
+```
+
+Open [the assistant](http://127.0.0.1:8000/). Send **Check my portfolio now**
+and open **Portfolio** to see the saved finding. Go back to the assistant and
+send **Send my portfolio summary now**, then check the local delivery ledger
+on the Portfolio page. The [Temporal UI](http://localhost:8233/) shows the
+underlying Workflows, Activities, and Schedules.
+
+### CLI walkthrough
+
+With Temporal and the worker running, check the routine feed, read the finding,
+and start a report.
+
+```bash
+uv run agent portfolio check alice --id portfolio-check-alice-first --wait
+uv run agent portfolio status alice
+uv run agent portfolio report alice --id portfolio-report-alice-first --wait
+```
+
+Create the hourly check and morning report schedules, then switch to the
+synthetic urgent feed to see how an alert runs independently.
+
+```bash
+uv run agent portfolio schedule alice --at 07:00 --tz America/Los_Angeles
+uv run agent portfolio feed alice --scenario urgent
+uv run agent portfolio check alice --id portfolio-check-alice-urgent --wait
+uv run agent outbox alice
+```
+
+Routine findings wait for a report. The `urgent` fixture produces an 8% ALFA
+drop, and the model classifies it using the prompt and remembered preferences.
+An urgent finding starts a separate delivery job. `--wait` waits for the check
+or report Workflow. Run `agent outbox alice` again if delivery is still pending.
+
+Reuse `--id` when retrying a submission. To schedule a one-off check, add
+`--in 30s`; it uses a delayed Workflow start because the check has several
+recovery boundaries. The smaller `agent schedule alice --in 30s` demo still
+uses the article's Standalone Activity helper. `agent schedule --at` requires
+a timezone-aware timestamp and normalizes it to UTC without truncating the ID.
+
+`uv run agent portfolio cancel alice` removes both recurring Schedules. Existing
+checks, reports, and delivery jobs continue. To supply different input, use
+`agent portfolio feed alice --file snapshot.json`; its format is the object
+shown by `agent portfolio status alice`. No live feed or trading API is included.
+
+Teach a preference through chat, or run `agent feedback alice "Only alert me
+on moves of 10% or more." --batch-size 1`. Once consolidation publishes it,
+later portfolio checks include the new memory revision. Report assembly uses
+saved findings without another model call.
+
+### Web frontend
+
+The web app is a FastAPI layer over the same helpers the CLI uses. The frontend
+is plain HTML and JavaScript with no build step. Run it on localhost. The demo
+user field selects local data, and the web app has no sign-in. Set
+`TEMPORAL_UI_URL` if you run the Temporal UI at a different address.
+
+- **Assistant:** chat with a session Workflow. Ask it to do something later
+  ("send me hello in 30 seconds") and it sets a timer: a Standalone Activity
+  with a start delay that wakes the session when it fires. Ask for a briefing
+  now or later and it submits one through the same scheduling helper. Ask for
+  one every week ("every Monday at 8am") and it sets up a Temporal Schedule,
+  which it can also move or cancel. What you tell it feeds memory
+  consolidation. Each message shows whether it started a turn, joined the
+  running one, or was queued. When the agent wants
+  to share a report, an approval card shows the exact parameters, the digest,
+  and a countdown, with Approve and Deny buttons. The chat streams over
+  Server-Sent Events, and each event's id is the session's event number.
+  **Disconnect** and **Reconnect** show the stream picking up from the last
+  event you saw, the same way a browser resumes with `Last-Event-ID`. The
+  browser keeps an unsent draft and lets you return to a recent session to
+  answer an approval. If the send response is lost, retrying the same draft
+  uses its original message ID.
+- **Portfolio** (read-only): source data, hourly checks and morning-report
+  schedules, saved findings, and actual deliveries. Ask the assistant "Check
+  my portfolio every hour and send a report at 7am America/Los_Angeles" or
+  "Send my portfolio summary now". A saved finding and a delivered message
+  are shown separately.
+- **Briefings** (read-only): the briefings the assistant scheduled (each a
+  Standalone Activity, with a countdown while it waits), the weekly Schedule,
+  recent briefing Workflows, reports, and the outbox. To get a briefing, ask
+  the assistant, once or every week.
+- **Memory** (read-only): the curated notes, and the consolidation Workflow
+  moving through batching, preparing, and publishing. What you tell the
+  assistant is its source material.
+- **Workspace:** start the VM pool, open a workspace, write files, and watch
+  save-and-release, then restore when you open it again.
+- **Operations:** inject faults, see operator alerts, and read the operation
+  log, with repeated attempts highlighted. When memory publication runs out of
+  retries, its alert has a **Retry publication** button that signals the
+  Workflow Run and the saved batch named in the alert.
+
+### Local data
+
+The sample saves reports, memory, the outbox, workspace files, and snapshots
+under `.data/`. Set `AGENT_DATA_DIR` to use another directory. Run the worker,
+web server, and CLI with the same data directory and Temporal namespace.
+
+The default dev server keeps Temporal execution state in memory. Start with a
+database file if you want to retain execution history across server restarts.
+
+```bash
+mkdir -p .data
+temporal server start-dev --db-filename .data/temporal.db
+```
+
+Use synthetic inputs in the demo. The configured model provider receives model
+requests, and Temporal retains execution payloads in history. The demo outbox
+records delivery locally.
+
+### Model providers
+
+`AGENT_MODEL_PROVIDER` picks where the model runs. Set it in `.env` and
+restart the worker and the web server.
+
+| Provider | Credentials | Model setting (default) |
+|---|---|---|
+| `anthropic` (default) | `ANTHROPIC_API_KEY` or an `ant auth login` profile | `AGENT_CLAUDE_MODEL` (`claude-opus-5-5`) |
+| `bedrock` | `AWS_REGION`, plus `AWS_BEARER_TOKEN_BEDROCK` or standard AWS credentials (environment, profile, SSO). Run `uv sync --locked --extra bedrock` first. | `AGENT_BEDROCK_MODEL` (`anthropic.claude-opus-5-5`) |
+| `openai` | `OPENAI_API_KEY` | `AGENT_OPENAI_MODEL` (`gpt-6.2-sol`) |
+
+The worker checks model access before it starts polling. For the Claude API
+and OpenAI, it looks up the configured model. For Bedrock, it checks the AWS
+libraries, region, and credentials locally. If the provider rejects the model,
+set the model variable above to an ID your account can use.
+
+The worker, CLI, and web server load `.env` from the current directory. Shell
+variables take precedence over values in that file. When signing in with
+`ant`, clear any stale `ANTHROPIC_API_KEY` that would override the sign-in.
+
+**The same everywhere:**
+
+- Inference clients use `max_retries=0`, so Temporal owns Activity retries.
+- Errors are classified as retryable (429, 5xx, connection) or not (400,
+  401, 403, 404, and OpenAI's `insufficient_quota`). `retry-after` becomes
+  the next retry delay.
+- Requests set `effort` explicitly, and memory proposals use structured
+  output.
+
+**Different per provider:**
+
+- **Claude API:** opts into server-side refusal fallbacks (`fallbacks: "default"`).
+- **Bedrock:** uses Anthropic's Bedrock client (`AsyncAnthropicBedrockMantle`).
+  Server-side fallbacks aren't offered there, so the SDK's client-side
+  fallback middleware retries a refused request on Claude Opus 4.8. The
+  Bedrock adapter has no automated tests.
+- **OpenAI:** uses the Responses API with `store=False`. The conversation
+  stays in the Claude message format in Workflow state, and
+  [`llm_openai.py`](src/always_on_agents/llm_openai.py) translates each
+  request and reply. Encrypted reasoning items are carried in the
+  conversation, so the model keeps its reasoning across tool calls. There is
+  no refusal fallback: a refusal fails the turn without a retry, as it does
+  on Claude when every fallback declines.
+
+Because the format in Workflow state doesn't change, you can switch provider
+with sessions still open. Each adapter skips the blocks only the other
+provider can read.
+
+### Temporal Cloud
+
+The worker, CLI, and web server use Temporal's standard environment
+configuration. Set `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, and
+`TEMPORAL_API_KEY`, or use a TOML profile. Use a namespace with Standalone
+Activities available for the briefing and timer examples.
 
 ## Article to code
 
@@ -117,194 +318,21 @@ The code carries two sets of comments, written for different readers.
   already says. `grep -rn "agent(" src tests` lists them.
   [`llms.txt`](llms.txt) indexes the patterns for retrieval.
 
-## Quickstart
-
-You need Python 3.12+, [uv](https://docs.astral.sh/uv/), and the Temporal CLI
-1.7 or later. Its dev server has Standalone Activities enabled.
-
-```bash
-temporal server start-dev
-```
-
-```bash
-uv sync
-```
-
-Copy the example settings, then put your Claude API key in `.env` (or skip
-the key and run `ant auth login`). To use Bedrock or OpenAI instead, see
-[Model providers](#model-providers).
-
-```bash
-cp .env.example .env
-```
-
-```bash
-uv run agent-worker
-```
-
-Then, in another terminal:
-
-```bash
-uv run agent portfolio check alice --id portfolio-check-alice-first --wait
-```
-
-```bash
-uv run agent portfolio status alice
-```
-
-```bash
-uv run agent portfolio report alice --id portfolio-report-alice-first --wait
-```
-
-```bash
-uv run agent portfolio schedule alice --at 07:00 --tz America/Los_Angeles
-```
-
-```bash
-uv run agent portfolio feed alice --scenario urgent
-uv run agent portfolio check alice --id portfolio-check-alice-urgent --wait
-uv run agent outbox alice
-```
-
-The first check saves a routine finding without notifying. The report sends
-it later. Switching the synthetic feed to `urgent` produces an 8% ALFA move;
-the model classifies it using the prompt and remembered preferences. An urgent
-finding starts a separate delivery job. `--wait` waits for the check or report
-handoff, so delivery may still be retrying when the command returns.
-
-Reuse `--id` when retrying a submission. To schedule a one-off check, add
-`--in 30s`; it uses a delayed Workflow start because the check has several
-recovery boundaries. The smaller `agent schedule alice --in 30s` demo still
-uses the article's Standalone Activity helper. `agent schedule --at` requires
-a timezone-aware timestamp and normalizes it to UTC without truncating the ID.
-
-`agent portfolio cancel alice` removes both recurring Schedules. Existing
-checks, reports, and delivery jobs continue. To supply different input, use
-`agent portfolio feed alice --file snapshot.json`; its format is the object
-shown by `agent portfolio status alice`. No live feed or trading API is included.
-
-Teach a preference through chat, or run `agent feedback alice "Only alert me
-on moves of 10% or more." --batch-size 1`. Once consolidation publishes it,
-later portfolio checks include the new memory revision. Report assembly uses
-saved findings; it does not run another model analysis. The Temporal UI at
-http://localhost:8233 shows each Workflow, Activity, and Schedule.
-
-### Web frontend
-
-With the dev server and a worker running:
-
-```bash
-uv run agent-web
-```
-
-Then open http://127.0.0.1:8000. If your Temporal UI isn't at
-http://localhost:8233, set `TEMPORAL_UI_URL` so the page's links point to it.
-The server is a thin FastAPI layer over the same helpers the CLI uses, and the
-page is plain HTML and JavaScript with no build step. It's a local development
-tool: it binds to `127.0.0.1` and has no authentication.
-
-- **Assistant:** chat with a session Workflow. Ask it to do something later
-  ("send me hello in 30 seconds") and it sets a timer: a Standalone Activity
-  with a start delay that wakes the session when it fires. Ask for a briefing
-  now or later and it submits one through the same scheduling helper. Ask for
-  one every week ("every Monday at 8am") and it sets up a Temporal Schedule,
-  which it can also move or cancel. What you tell it feeds memory
-  consolidation. Each message shows whether it started a turn, joined the
-  running one, or was queued. When the agent wants
-  to share a report, an approval card shows the exact parameters, the digest,
-  and a countdown, with Approve and Deny buttons. The chat streams over
-  Server-Sent Events, and each event's id is the session's event number.
-  **Disconnect** and **Reconnect** show the stream picking up from the last
-  event you saw, the same way a browser resumes with `Last-Event-ID`. The
-  browser keeps an unsent draft and lets you return to a recent session to
-  answer an approval. If the send response is lost, retrying the same draft
-  uses its original message ID.
-- **Portfolio** (read-only): source data, hourly checks and morning-report
-  schedules, saved findings, and actual deliveries. Ask the assistant "Check
-  my portfolio every hour and send a report at 7am America/Los_Angeles" or
-  "Send my portfolio summary now". A saved finding and a delivered message
-  are shown separately.
-- **Briefings** (read-only): the briefings the assistant scheduled (each a
-  Standalone Activity, with a countdown while it waits), the weekly Schedule,
-  recent briefing Workflows, reports, and the outbox. To get a briefing, ask
-  the assistant, once or every week.
-- **Memory** (read-only): the curated notes, and the consolidation Workflow
-  moving through batching, preparing, and publishing. What you tell the
-  assistant is its source material.
-- **Workspace:** start the VM pool, open a workspace, write files, and watch
-  save-and-release, then restore when you open it again.
-- **Operations:** inject faults, see operator alerts, and read the operation
-  log, with repeated attempts highlighted. When memory publication runs out of
-  retries, its alert has a **Retry publication** button that signals the
-  Workflow Run and the saved batch named in the alert.
-
-### Model providers
-
-`AGENT_MODEL_PROVIDER` picks where the model runs. Set it in `.env` and
-restart the worker and the web server.
-
-| Provider | Credentials | Model setting (default) |
-|---|---|---|
-| `anthropic` (default) | `ANTHROPIC_API_KEY` or an `ant auth login` profile | `AGENT_CLAUDE_MODEL` (`claude-opus-5-5`) |
-| `bedrock` | `AWS_REGION`, plus `AWS_BEARER_TOKEN_BEDROCK` or standard AWS credentials (environment, profile, SSO). Run `uv sync --extra bedrock` first. | `AGENT_BEDROCK_MODEL` (`anthropic.claude-opus-5-5`) |
-| `openai` | `OPENAI_API_KEY` | `AGENT_OPENAI_MODEL` (`gpt-6.2-sol`) |
-
-The worker checks the provider before it starts and exits with a clear
-message if something is missing. For the Claude API and OpenAI it does a
-free model lookup. Bedrock has no free lookup, so the worker checks the AWS
-libraries, the region and the credentials locally. The worker and CLI load a
-`.env` file from the current directory (copy [`.env.example`](.env.example)).
-Variables already set in your shell win, and blank values are ignored.
-
-**The same everywhere:**
-
-- Every client runs with `max_retries=0`, so Temporal owns retries.
-- Errors are classified as retryable (429, 5xx, connection) or not (400,
-  401, 403, 404, and OpenAI's `insufficient_quota`). `retry-after` becomes
-  the next retry delay.
-- Requests set `effort` explicitly, and memory proposals use structured
-  output.
-
-**Different per provider:**
-
-- **Claude API:** opts into server-side refusal fallbacks (`fallbacks: "default"`).
-- **Bedrock:** uses Anthropic's Bedrock client (`AsyncAnthropicBedrockMantle`).
-  Server-side fallbacks aren't offered there, so the SDK's client-side
-  fallback middleware retries a refused request on Claude Opus 4.8. The
-  Bedrock adapter has no automated tests.
-- **OpenAI:** uses the Responses API with `store=False`. The conversation
-  stays in the Claude message format in Workflow state, and
-  [`llm_openai.py`](src/always_on_agents/llm_openai.py) translates each
-  request and reply. Encrypted reasoning items are carried in the
-  conversation, so the model keeps its reasoning across tool calls. There is
-  no refusal fallback: a refusal fails the turn without a retry, as it does
-  on Claude when every fallback declines.
-
-Because the format in Workflow state doesn't change, you can switch provider
-with sessions still open. Each adapter skips the blocks only the other
-provider can read.
-
-### Temporal Cloud
-
-The worker and CLI connect through Temporal's standard environment config.
-Set `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, and `TEMPORAL_API_KEY`, or use a
-TOML profile. No code changes are needed.
-
 ## Recovery drills
 
 The article ends with a checklist: restart the worker before a wake-up,
 interrupt a turn after an expensive call, disconnect while approval is
 pending, then check what woke, what repeated, and what reached the outside
-world. These drills do exactly that. Each one makes real Claude calls, a few
-cents' worth.
+world. Drills that run a turn or analyze a portfolio make real model calls
+through the configured provider.
 
 Two tools make the results visible:
 
 - `uv run agent fault POINT [COUNT] [--mode error|crash]` makes the next COUNT
   calls at a fault point fail (a retryable error) or kill the worker process
   on the spot. The points are `model_call`, `after_model_call`,
-  `write_report`, `deliver`, `publish_memory`, `provision_vm`, and
-  `snapshot_workspace`.
+  `write_report`, `save_finding`, `deliver`, `after_delivery`, `publish_memory`,
+  `provision_vm`, and `snapshot_workspace`.
 - `uv run agent ops [--op OP] [--key PREFIX]` is the operation log: every
   model call, tool call, delivery, and provider call, with its attempt number.
 
@@ -619,35 +647,19 @@ the application ledger supplies persistent delivery deduplication here.
 uv run pytest
 ```
 
-The tests run in about a minute. They use the installed `temporal` CLI as a
-local dev server (or download one). So they're free and repeatable, they
-substitute a deterministic test double for the model
-([`tests/fake_model.py`](tests/fake_model.py)). The application never uses it:
-it always runs on real models.
-The Claude and OpenAI clients are tested against a mock HTTP transport,
-including a whole agent turn through the OpenAI adapter. The tests
-cover:
+The suite starts an isolated Temporal dev server using the installed CLI or
+the SDK's download. Tests use [a deterministic model fixture](tests/fake_model.py)
+and mock HTTP transports for the Claude and OpenAI clients. Running the tests
+requires no model credentials.
 
-- scheduling and duplicate rejection, and a delayed job outliving a worker
-- coarse vs. fine-grained retry counts, and a worker restart mid-turn
-- the workflow-as-tool
-- memory batching, publication recovery, operator escalation, and stale batches
-- the pool's health checks, orphan cleanup, rate limiting, and Continue-As-New
-- save and restore
-- approvals (restart, wrong digest, denial, expiry) and join/queue
-- the chat's timers (including one that fires after the session ended), scheduled briefings, and memory
-- the web API, including the session stream resuming from `Last-Event-ID`
-- replay of each Workflow type
-- portfolio checks, timezone-aware submission IDs, independent schedules, and fixed report batches
-- saved-file restoration and exclusive workspace ownership across overlapping checks
-- delivery retries and worker restart without repeated analysis; deduplication after an unrecorded delivery completion
-- already-delivered alerts in morning reports, and suppression of alerts covered by a report
-- approval content staying fixed while reports change, and completed session IDs rejected on restart
-- joined corrections reaching memory exactly once, and large backlogs draining across multiple batches
-- saved memory proposals reused after an unrecorded preparation completion
-- workspace edits finishing before snapshot/release, with persistent write deduplication
-- workspace claims progressing for unrelated users during a busy or canceled claim
-- save-before-release on cancellation and protection against stale workspace owners
-- bounded session context and pending work across Continue-As-New
-- failed, interrupted, and unknown execution states shown separately from saved findings or published memory
-- replay of captured session, memory, and workspace histories from the original sample
+- Scheduling tests cover delays, duplicate submissions, and Worker restarts.
+- Recovery tests compare whole-turn retries with per-Activity retries and
+  check that saved analysis and memory proposals survive provider failures.
+- Workspace tests cover exclusive leases, cancellation, and save-before-release.
+- Session tests cover bound approvals, reconnection, and Continue-As-New.
+- [Historical fixtures](tests/histories/README.md) exercise replay against
+  earlier Workflow definitions.
+
+## License
+
+This reference implementation is available under the [MIT License](LICENSE).
