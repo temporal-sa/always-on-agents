@@ -16,7 +16,7 @@ The agent runs on Claude (`claude-opus-5-5`) by default, so you need a Claude
 API key or an `ant auth login` sign-in to run it. It can also run on Claude
 through Amazon Bedrock, or on OpenAI models (see [Model providers](#model-providers)).
 
-[Quickstart](#quickstart) · [Architecture](#architecture) · [Recovery drills](#recovery-drills)
+[Quickstart](#quickstart) · [Use a pattern in your project](docs/use-a-pattern.md) · [Article to code](#article-to-code) · [Recovery drills](#recovery-drills)
 
 ## Quickstart
 
@@ -60,6 +60,10 @@ send **Send my portfolio summary now**, then check the local delivery ledger
 on the Portfolio page. The [Temporal UI](http://localhost:8233/) shows the
 underlying Workflows, Activities, and Schedules.
 
+To see a job survive a stopped worker, [schedule a briefing and stop the worker
+before it's due](#1-restart-the-worker-before-a-scheduled-wake-up). The job
+stays scheduled in Temporal and runs once when the worker comes back.
+
 ### CLI walkthrough
 
 With Temporal and the worker running, check the routine feed, read the finding,
@@ -93,14 +97,39 @@ uses the article's Standalone Activity helper. `agent schedule --at` requires
 a timezone-aware timestamp and normalizes it to UTC without truncating the ID.
 
 `uv run agent portfolio cancel alice` removes both recurring Schedules. Existing
-checks, reports, and delivery jobs continue. To supply different input, use
-`agent portfolio feed alice --file snapshot.json`; its format is the object
-shown by `agent portfolio status alice`. No live feed or trading API is included.
+checks, reports, and delivery jobs continue.
 
-Teach a preference through chat, or run `agent feedback alice "Only alert me
-on moves of 10% or more." --batch-size 1`. Once consolidation publishes it,
-later portfolio checks include the new memory revision. Report assembly uses
-saved findings without another model call.
+### Import a snapshot
+
+Load the routine fixture and save the printed JSON as a starting point.
+
+```bash
+uv run agent portfolio feed alice --scenario routine > snapshot.json
+```
+
+Edit `snapshot.json`. Use a new `snapshot_id` for a new quote event and keep
+`positions` at the top level. In `agent portfolio status alice`, this same
+object appears under `source`.
+
+```bash
+uv run agent portfolio feed alice --file snapshot.json
+uv run agent portfolio status alice
+```
+
+### Watch a preference take effect
+
+Tell the assistant a preference and open **Memory**. A batch started by chat
+begins processing after three messages or five minutes, whichever comes
+first. Wait for the new published revision before requesting another briefing
+or portfolio check. This command starts a one-message batch for a user with no
+consolidation running.
+
+```bash
+uv run agent feedback alice "Only alert me on moves of 10% or more." --batch-size 1
+```
+
+Portfolio checks read the published notes. Morning reports assemble saved
+findings without another model call.
 
 ### Web frontend
 
@@ -218,6 +247,9 @@ configuration. Set `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, and
 Activities available for the briefing and timer examples.
 
 ## Article to code
+
+For a concrete starting point in an existing codebase, see
+[Use a pattern in your project](docs/use-a-pattern.md).
 
 | Article section | Pattern | Code |
 |---|---|---|
@@ -390,8 +422,12 @@ uv run agent job briefing-alice-monday
 ```
 
 It shows `RUNNING (SCHEDULED)`: Temporal kept the job through the wait. Start
-the worker again, and the job runs once, at attempt 1. The application kept no
-timer table, and nothing had to recover the wake-up.
+the worker again and wait for the result. On a healthy run the job completes
+at attempt 1, even though the worker was down at the due time.
+
+```bash
+uv run agent job briefing-alice-monday --wait
+```
 
 ### 2. Interrupt a turn after an expensive model call
 

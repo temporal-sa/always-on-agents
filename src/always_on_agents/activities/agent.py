@@ -51,8 +51,8 @@ from ..llm import ModelClient
 from ..store import AppStore
 from .heartbeat import heartbeating
 
-# Chat messages feed memory in small batches, so a preference mentioned in
-# conversation reaches the next briefing within minutes.
+# Chat sends small batches to memory. Later briefings read the last published
+# revision while a new one is being prepared.
 CHAT_MEMORY_BATCH_SIZE = 3
 CHAT_MEMORY_MAX_WAIT = timedelta(minutes=5)
 
