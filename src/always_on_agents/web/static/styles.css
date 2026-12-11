@@ -265,7 +265,7 @@ td.mono { word-break: break-all; }
 .file pre { margin: 4px 0 0; white-space: pre-wrap; font-family: var(--mono); font-size: 12px; color: var(--muted); }
 
 /* ---------- toasts ---------- */
-.toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 10; }
+.toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 10; pointer-events: none; }
 .toast {
   background: var(--text); color: var(--bg); padding: 9px 14px; border-radius: 8px;
   box-shadow: 0 6px 20px rgba(0,0,0,.18); font-size: 13px; max-width: 380px;

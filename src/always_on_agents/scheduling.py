@@ -113,6 +113,7 @@ async def schedule_wakeup(client: Client, wake: WakeUp, delay: timedelta, *, tas
             task_queue=task_queue,
             start_to_close_timeout=timedelta(seconds=30),
             start_delay=delay,
+            id_reuse_policy=ActivityIDReusePolicy.REJECT_DUPLICATE,
             retry_policy=RetryPolicy(maximum_interval=timedelta(minutes=1)),
         )
     except ActivityAlreadyStartedError:
@@ -302,7 +303,9 @@ async def set_portfolio_schedules(
     for kind, run, request, calendar, catchup in entries:
         schedule_id = f"portfolio-{kind}-{user_id}"
         schedule = Schedule(
-            action=ScheduleActionStartWorkflow(run, request, id=f"{schedule_id}-run", task_queue=task_queue),
+            action=ScheduleActionStartWorkflow(
+                run, request, id=f"{schedule_id}-run", task_queue=task_queue, memo={"user_id": user_id}
+            ),
             spec=ScheduleSpec(calendars=[calendar], time_zone_name=time_zone),
             policy=SchedulePolicy(overlap=ScheduleOverlapPolicy.SKIP, catchup_window=catchup),
         )

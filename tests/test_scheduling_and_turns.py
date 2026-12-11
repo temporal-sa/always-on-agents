@@ -10,8 +10,14 @@ import pytest
 from temporalio.client import ActivityExecutionStatus
 
 from always_on_agents import app
-from always_on_agents.domain import TurnOutcome
-from always_on_agents.scheduling import describe_weekly_briefing, schedule_briefing, set_weekly_briefing_schedule
+from always_on_agents.agent.tools import ToolExecutor
+from always_on_agents.domain import ToolCall, TurnOutcome, WakeUp
+from always_on_agents.scheduling import (
+    describe_weekly_briefing,
+    schedule_briefing,
+    schedule_wakeup,
+    set_weekly_briefing_schedule,
+)
 
 from .conftest import assert_replays, eventually, running_workers
 from .fake_model import FakeModel
@@ -90,10 +96,34 @@ async def test_turn_can_call_a_workflow_as_a_tool(client, settings, store, worke
     handle = await app.start_turn(client, settings, "frank", "turn-frank-1")
     outcome = await handle.result()
     research = client.get_workflow_handle("research-turn-frank-1-toolu_01_2_start_research")
-    assert (await research.describe()).status.name == "COMPLETED"
+    original = await research.describe()
+    assert original.status.name == "COMPLETED"
+    executor = ToolExecutor(store, client, settings.interactive_queue, settings.scheduled_queue, settings)
+    repeated = await executor.execute(
+        ToolCall(
+            "start_research",
+            {"question": "What changed in competitor pricing this week?"},
+            "toolu_01_2_start_research",
+            "frank",
+            outcome.turn_id,
+        )
+    )
+    assert not repeated.is_error and research.id in repeated.content
+    assert (await research.describe()).run_id == original.run_id
     report = store.get_report(outcome.turn_id)
     assert report and "## Research" in report["body"]
     await assert_replays(research)
+
+
+async def test_completed_wakeup_submission_keeps_its_original_run(client, settings, store, workers):
+    wake = WakeUp("no-running-session", "wake-retry-user", f"{settings.pool_workflow_id}-retry", "A durable reminder")
+    assert await schedule_wakeup(client, wake, timedelta(), task_queue=settings.scheduled_queue)
+    handle = client.get_activity_handle(f"timer-{wake.timer_id}")
+    await handle.result()
+    original = await handle.describe()
+    assert not await schedule_wakeup(client, wake, timedelta(), task_queue=settings.scheduled_queue)
+    assert (await handle.describe()).activity_run_id == original.activity_run_id
+    assert len(store.outbox(wake.user_id)) == 1
 
 
 async def test_scheduled_turn_survives_worker_restart_mid_turn(client, settings, store):

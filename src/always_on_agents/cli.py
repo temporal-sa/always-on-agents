@@ -10,12 +10,15 @@ import argparse
 import asyncio
 import json
 import re
+import shlex
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from temporalio.client import Client
+from temporalio.client import Client, WorkflowFailureError, WorkflowUpdateFailedError
+from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.service import RPCError
 
 from . import app, scheduling
 from .config import Settings, load_dotenv
@@ -31,7 +34,10 @@ def duration(text: str) -> timedelta:
     if not match:
         raise argparse.ArgumentTypeError("use a duration like 30s, 5m, 2h, or 1d")
     units = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
-    return timedelta(**{units[match.group(2)]: float(match.group(1))})
+    try:
+        return timedelta(**{units[match.group(2)]: float(match.group(1))})
+    except OverflowError as err:
+        raise argparse.ArgumentTypeError("duration is too large") from err
 
 
 def show(value: Any) -> None:
@@ -45,7 +51,12 @@ def show(value: Any) -> None:
 
 async def cmd_schedule(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
     if a.at:
-        due_at = datetime.fromisoformat(a.at)
+        try:
+            due_at = datetime.fromisoformat(a.at)
+        except ValueError as err:
+            raise ValueError(
+                "--at must be an ISO timestamp with a timezone, for example 2030-06-15T09:00:00+00:00"
+            ) from err
         if due_at.tzinfo is None or due_at.utcoffset() is None:
             raise ValueError("--at must include a timezone, for example +00:00")
         due_at = due_at.astimezone(UTC)
@@ -57,7 +68,7 @@ async def cmd_schedule(c: Client, s: Settings, st: AppStore, a: argparse.Namespa
         ok = await scheduling.schedule_briefing(c, a.user, due, delay, task_queue=s.scheduled_queue)
         activity_id = f"briefing-{a.user}-{due}"
     print(("submitted " if ok else "already submitted: ") + activity_id)
-    print(f"watch it:  uv run agent job {activity_id}")
+    print(f"watch it:  uv run agent job {shlex.quote(activity_id)}")
 
 
 async def cmd_inbox(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
@@ -143,10 +154,9 @@ async def cmd_feedback(c: Client, s: Settings, st: AppStore, a: argparse.Namespa
 
 
 async def cmd_consolidate(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
-    if await app.consolidate_now(c, s, a.user):
-        print("started a consolidation run")
-    else:
-        print("rejected: a consolidation run is already in progress for this user (Fail conflict policy)")
+    if not await app.consolidate_now(c, s, a.user):
+        raise ValueError("a consolidation run is already in progress for this user")
+    print("started a consolidation run")
 
 
 async def cmd_nightly(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
@@ -185,8 +195,10 @@ async def cmd_pool(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) 
 async def cmd_workspace(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
     handle = c.get_workflow_handle(lease_workflow_id(a.workspace))
     if a.action == "open":
-        await app.open_workspace(c, s, a.workspace, idle_timeout=a.idle)
-        print(f"lease {lease_workflow_id(a.workspace)} started (saves and releases after {a.idle} idle)")
+        if await app.open_workspace(c, s, a.workspace, idle_timeout=a.idle):
+            print(f"lease {lease_workflow_id(a.workspace)} started (saves and releases after {a.idle} idle)")
+        else:
+            print(f"lease {lease_workflow_id(a.workspace)} is already open and kept its original idle timeout")
     elif a.action == "write":
         path = await app.write_workspace_file(c, st, a.workspace, a.name, a.text)
         print(f"wrote {path}")
@@ -208,7 +220,10 @@ async def cmd_vm(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) ->
 
 async def cmd_session(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
     if a.action == "start":
-        await app.start_session(c, s, a.session, a.user, approval_timeout=a.approval_timeout)
+        try:
+            await app.start_session(c, s, a.session, a.user, approval_timeout=a.approval_timeout)
+        except WorkflowAlreadyStartedError as err:
+            raise ValueError("this session has ended. Use a new session ID.") from err
         print(f"session-{a.session} running")
     elif a.action == "send":
         accepted = await app.send_session_message(c, a.session, a.id or uuid.uuid4().hex[:8], a.text, a.mode)
@@ -225,7 +240,13 @@ async def cmd_session(c: Client, s: Settings, st: AppStore, a: argparse.Namespac
 async def _follow(c: Client, session_id: str, since: int, once: bool) -> None:
     print(f"following session-{session_id} from event {since} (Ctrl-C disconnects; the session keeps going)")
     while True:
+        status = await app.session_status(c, session_id)
+        if since > status.last_seq:
+            print(f"Event {since} is ahead of this session. Showing the available history.")
+            since = 0
         for event in await app.session_events(c, session_id, since):
+            if event.seq > since + 1:
+                print(f"Earlier events are no longer available. Resuming at event {event.seq}.")
             extra = f"  {json.dumps(event.data)}" if event.data else ""
             print(f"[{event.seq:>3}] {event.kind:<18} {event.text}{extra}")
             since = event.seq
@@ -240,9 +261,10 @@ async def _approve(c: Client, session_id: str, approval_id: str | None, approve:
     pending = (await app.session_status(c, session_id)).pending_approvals
     if approval_id:
         pending = [p for p in pending if p.approval_id == approval_id]
-    if len(pending) != 1:
-        print("pending approvals:", [p.approval_id for p in pending] or "none")
-        return
+    if not pending:
+        raise ValueError("no matching approval is waiting")
+    if len(pending) > 1:
+        raise ValueError("choose a pending approval with --approval-id: " + ", ".join(p.approval_id for p in pending))
     p = pending[0]
     print(
         f"{'approving' if approve else 'denying'} {p.tool} {json.dumps(p.input)} (digest {p.digest}, expires {p.expires_at})"
@@ -406,15 +428,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     load_dotenv()
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
     if args.command == "session":
+        if args.action in ("start", "send") and not (args.arg or "").strip():
+            required = "user" if args.action == "start" else "message text"
+            parser.error(f"session {args.action} requires {required}")
         if args.action == "start":
             args.user = args.arg
         args.text = args.arg
-    settings = Settings.from_env()
-    store = AppStore(settings.data_dir)
 
     async def run() -> None:
+        settings = Settings.from_env()
+        store = AppStore(settings.data_dir)
         client = await connect()
         await args.fn(client, settings, store, args)
 
@@ -422,6 +448,11 @@ def main() -> None:
         asyncio.run(run())
     except KeyboardInterrupt:
         print("\ndisconnected")
+    except (ValueError, OSError, RPCError, WorkflowFailureError, WorkflowUpdateFailedError) as err:
+        cause = err
+        while isinstance(cause, (WorkflowFailureError, WorkflowUpdateFailedError)) and cause.cause is not None:
+            cause = cause.cause
+        parser.exit(1, f"agent: {getattr(cause, 'message', None) or str(cause)}\n")
 
 
 if __name__ == "__main__":

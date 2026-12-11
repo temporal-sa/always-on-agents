@@ -31,7 +31,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -39,24 +39,36 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from temporalio.client import Client, WorkflowExecutionStatus, WorkflowUpdateFailedError
+from temporalio.client import (
+    Client,
+    WorkflowExecutionStatus,
+    WorkflowQueryFailedError,
+    WorkflowQueryRejectedError,
+    WorkflowUpdateFailedError,
+)
+from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
 from .. import app as agent_app
 from .. import scheduling
+from ..agent.messages import serialized_size
 from ..agent.portfolio import alert_message_id
 from ..config import Settings, load_dotenv
 from ..domain import ConsolidationOutcome, PoolConfig, TurnOutcome
-from ..store import AppStore
+from ..store import FAULT_POINTS, AppStore, StaleWorkspaceLeaseError
 from ..worker import connect
 from ..workflows.memory import PUBLICATION_FAILED, MemoryConsolidationWorkflow, batch_run, consolidation_workflow_id
+from ..workflows.session import MESSAGE_BYTES
 from ..workflows.workspace import WorkspaceLeaseWorkflow, WorkspacePoolWorkflow, lease_workflow_id
 
 STATIC_DIR = Path(__file__).parent / "static"
-# agent(constraint): web/static/app.js has the same SAFE_ID pattern. Change both.
-SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
-SAFE_FILE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$")
+MAX_ID_LENGTH = 48
+MESSAGE_CHAR_LIMIT = 4000
+# agent(constraint): web/static/app.js has the same SAFE_ID rules. Change both.
+SAFE_ID = re.compile(rf"[A-Za-z0-9_-]{{1,{MAX_ID_LENGTH}}}")
+SAFE_FILE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
 STREAM_POLL_SECONDS = 0.5
+STATUS_TIMEOUT = timedelta(seconds=3)
 
 
 class RevalidatingStaticFiles(StaticFiles):
@@ -79,7 +91,7 @@ class SessionRequest(BaseModel):
 
 
 class MessageRequest(BaseModel):
-    text: str = Field(min_length=1, max_length=4000)
+    text: str = Field(min_length=1, max_length=MESSAGE_CHAR_LIMIT)
     mode: str = "auto"
     client_message_id: str | None = None
 
@@ -114,7 +126,7 @@ class FaultRequest(BaseModel):
 
 
 def _check_id(value: str, what: str = "id") -> str:
-    if not SAFE_ID.match(value):
+    if not SAFE_ID.fullmatch(value):
         raise HTTPException(400, f"{what} must be 1-48 letters, digits, '-' or '_'")
     return value
 
@@ -151,6 +163,9 @@ async def _execution_state(client: Client, workflow_id: str) -> dict[str, Any]:
         "status": desc.status.name,
         "pending": pending,
         "retrying": any(item["attempt"] > 1 for item in pending),
+        "starts_at": _iso(desc.execution_time)
+        if desc.execution_time and desc.execution_time > datetime.now(UTC)
+        else None,
     }
 
 
@@ -176,8 +191,9 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
 
     @api.exception_handler(RPCError)
     async def _rpc_error(_: Request, err: RPCError) -> JSONResponse:
-        code = 404 if err.status == RPCStatusCode.NOT_FOUND else 502
-        return JSONResponse({"detail": err.message}, status_code=code)
+        code = {RPCStatusCode.NOT_FOUND: 404, RPCStatusCode.FAILED_PRECONDITION: 409}.get(err.status, 502)
+        detail = "This execution has ended." if "workflow execution already completed" in err.message else err.message
+        return JSONResponse({"detail": detail}, status_code=code)
 
     @api.exception_handler(WorkflowUpdateFailedError)
     async def _update_failed(_: Request, err: WorkflowUpdateFailedError) -> JSONResponse:
@@ -195,6 +211,8 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
             "temporal_ui": os.environ.get("TEMPORAL_UI_URL", "http://localhost:8233").rstrip("/"),
             "queues": list(settings.all_queues),
             "pool_workflow_id": settings.pool_workflow_id,
+            "message_limits": {"characters": MESSAGE_CHAR_LIMIT, "encoded_bytes": MESSAGE_BYTES},
+            "fault_points": FAULT_POINTS,
         }
 
     # -- briefings (read-only) -----------------------------------------------------
@@ -207,6 +225,19 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
             asyncio.to_thread(store.portfolio_checks, user, 30),
             scheduling.describe_portfolio_schedules(tc(), user),
         )
+        by_id = {check["check_id"]: check for check in checks}
+        # Active checks can exist in Temporal before they have anything to save.
+        pending = "WorkflowType = 'PortfolioCheckWorkflow' AND ExecutionStatus = 'Running'"
+        async for execution in tc().list_workflows(pending, page_size=50):
+            if execution.id not in by_id and await execution.memo_value("user_id", None, type_hint=str) == user:
+                by_id[execution.id] = {
+                    "check_id": execution.id,
+                    "created_at": _iso(execution.start_time),
+                    "finding": None,
+                }
+                if len(by_id) >= 60:
+                    break
+        checks = sorted(by_id.values(), key=lambda c: (c["created_at"] or "", c["check_id"]), reverse=True)[:30]
 
         async def describe_check(check: dict[str, Any]) -> dict[str, Any]:
             check["execution"] = await _execution_state(tc(), check["check_id"])
@@ -225,25 +256,23 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
     @api.get("/api/users/{user}/turns")
     async def turns(user: str) -> list[dict[str, Any]]:
         _check_id(user, "user")
-        found = []
-        async for wf in tc().list_workflows("WorkflowType = 'BriefingTurnWorkflow'", limit=200):
-            if wf.id.startswith((f"turn-{user}-", f"briefing-run-{user}-")):
-                found.append(
-                    {"turn_id": wf.id, "status": wf.status.name if wf.status else None, "started": _iso(wf.start_time)}
-                )
-        return sorted(found, key=lambda t: t["started"] or "", reverse=True)[:15]
+        query = (
+            f"WorkflowType = 'BriefingTurnWorkflow' AND "
+            f"(WorkflowId STARTS_WITH 'turn-{user}-' OR WorkflowId STARTS_WITH 'briefing-run-{user}-')"
+        )
+        return [
+            {"turn_id": wf.id, "status": wf.status.name if wf.status else None, "started": _iso(wf.start_time)}
+            async for wf in tc().list_workflows(query, limit=15, page_size=15)
+        ]
 
     @api.get("/api/users/{user}/scheduled")
     async def scheduled(user: str) -> list[dict[str, Any]]:
         _check_id(user, "user")
-        items = []
-        async for act in tc().list_activities("ActivityType = 'run_briefing_turn'", limit=200):
-            if act.activity_id.startswith(f"briefing-{user}-"):
-                items.append(act)
-        items = sorted(items, key=lambda a: a.schedule_time or 0, reverse=True)[:10]
+        query = f"ActivityType = 'run_briefing_turn' AND ActivityId STARTS_WITH 'briefing-{user}-'"
+        items = [act async for act in tc().list_activities(query, limit=10, page_size=10)]
 
         async def describe(act: Any) -> dict[str, Any]:
-            handle = tc().get_activity_handle(act.activity_id, result_type=TurnOutcome)
+            handle = tc().get_activity_handle(act.activity_id, run_id=act.activity_run_id, result_type=TurnOutcome)
             d = await handle.describe()
             entry = {
                 "activity_id": d.activity_id,
@@ -292,23 +321,28 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
         _check_id(user, "user")
         revision, notes = await asyncio.to_thread(store.current_memory, user)
         unprocessed = await asyncio.to_thread(store.unprocessed_count, user)
-        handle = tc().get_workflow_handle(consolidation_workflow_id(user), result_type=ConsolidationOutcome)
-        desc = await _not_found_ok(handle.describe())
+        workflow_id = consolidation_workflow_id(user)
+        handle = tc().get_workflow_handle(workflow_id, result_type=ConsolidationOutcome)
         workflow = None
-        if desc is not None:
-            workflow = {"status": desc.status.name, "run_id": desc.run_id}
-            if desc.status == WorkflowExecutionStatus.RUNNING:
-                workflow["state"] = await handle.query(
-                    MemoryConsolidationWorkflow.status, rpc_timeout=timedelta(seconds=3)
-                )
-            elif desc.status == WorkflowExecutionStatus.COMPLETED:
-                workflow["published_revisions"] = (await handle.result()).revisions_published
+        try:
+            desc = await _not_found_ok(handle.describe(rpc_timeout=STATUS_TIMEOUT))
+            if desc is not None:
+                workflow = {"status": desc.status.name, "run_id": desc.run_id}
+                run = tc().get_workflow_handle(workflow_id, run_id=desc.run_id, result_type=ConsolidationOutcome)
+                if desc.status == WorkflowExecutionStatus.RUNNING:
+                    workflow["state"] = await run.query(MemoryConsolidationWorkflow.status, rpc_timeout=STATUS_TIMEOUT)
+                elif desc.status == WorkflowExecutionStatus.COMPLETED:
+                    outcome = await run.result(follow_runs=False, rpc_timeout=STATUS_TIMEOUT)
+                    workflow["published_revisions"] = outcome.revisions_published
+        except (RPCError, WorkflowQueryRejectedError, WorkflowQueryFailedError):
+            # Published notes in the application store do not depend on a live Workflow Query.
+            workflow = {**(workflow or {"status": "UNKNOWN"}), "details_unavailable": True}
         return {
             "revision": revision,
             "notes": [n.__dict__ for n in notes],
             "unprocessed": unprocessed,
             "workflow": workflow,
-            "workflow_id": consolidation_workflow_id(user),
+            "workflow_id": workflow_id,
         }
 
     # -- sessions ----------------------------------------------------------------------
@@ -316,10 +350,16 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
     @api.post("/api/sessions")
     async def start_session(body: SessionRequest) -> dict[str, str]:
         user = _check_id(body.user, "user")
-        session_id = _check_id(body.session_id or f"{user}-{uuid.uuid4().hex[:6]}", "session_id")
-        await agent_app.start_session(
-            tc(), settings, session_id, user, approval_timeout=timedelta(seconds=body.approval_timeout_seconds)
-        )
+        suffix = f"-{uuid.uuid4().hex[:6]}"
+        session_id = _check_id(body.session_id or user[: MAX_ID_LENGTH - len(suffix)] + suffix, "session_id")
+        try:
+            await agent_app.start_session(
+                tc(), settings, session_id, user, approval_timeout=timedelta(seconds=body.approval_timeout_seconds)
+            )
+        except agent_app.SessionConflictError as err:
+            raise HTTPException(409, str(err)) from err
+        except WorkflowAlreadyStartedError as err:
+            raise HTTPException(409, "This session has ended. Start a new session.") from err
         return {"session_id": session_id, "workflow_id": f"session-{session_id}"}
 
     @api.get("/api/sessions/{session_id}/status")
@@ -331,6 +371,8 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
         _check_id(session_id, "session_id")
         if body.mode not in ("auto", "queue"):
             raise HTTPException(400, "mode must be 'auto' or 'queue'")
+        if serialized_size(body.text) > MESSAGE_BYTES:
+            raise HTTPException(413, "Shorten this message to fit the 16 KiB encoded size limit.")
         message_id = body.client_message_id or uuid.uuid4().hex[:12]
         accepted = await agent_app.send_session_message(tc(), session_id, message_id, body.text, body.mode)
         return _plain(accepted)
@@ -350,7 +392,12 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
     async def session_events(session_id: str, request: Request, since: int = 0) -> StreamingResponse:
         _check_id(session_id, "session_id")
         last_seen = request.headers.get("last-event-id")
-        after = int(last_seen) if last_seen and last_seen.isdigit() else since
+        after = max(0, since)
+        if last_seen and last_seen.isascii() and last_seen.isdecimal():
+            try:
+                after = int(last_seen)
+            except ValueError:
+                pass
 
         async def stream() -> AsyncIterator[str]:
             cursor = after
@@ -358,8 +405,12 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
             yield "retry: 1500\n\n"
             while not await request.is_disconnected():
                 try:
-                    events = await agent_app.session_events(tc(), session_id, cursor)
                     status = _plain(await agent_app.session_status(tc(), session_id))
+                    if cursor > status["last_seq"]:
+                        cursor = 0
+                        last_status = None
+                        yield "id: 0\nevent: reset\ndata: {}\n\n"
+                    events = await agent_app.session_events(tc(), session_id, cursor)
                 except RPCError as err:
                     if err.status == RPCStatusCode.NOT_FOUND:
                         yield f"event: gone\ndata: {json.dumps({'detail': err.message})}\n\n"
@@ -370,6 +421,8 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
                     last_status = None  # re-send status once queries work again
                     await asyncio.sleep(2)
                     continue
+                if events and events[0].seq > cursor + 1:
+                    yield f"event: history_truncated\ndata: {json.dumps({'first_available': events[0].seq})}\n\n"
                 for event in events:
                     cursor = event.seq
                     yield f"id: {event.seq}\nevent: session\ndata: {json.dumps(_plain(event))}\n\n"
@@ -379,7 +432,7 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
                     yield f"event: status\ndata: {encoded}\n\n"
                 elif not events:
                     yield ": keep-alive\n\n"
-                if status["closed"] and not status["turn_running"] and not events:
+                if status["closed"] and not status["turn_running"] and not status["queued_messages"] and not events:
                     return
                 await asyncio.sleep(STREAM_POLL_SECONDS)
 
@@ -412,15 +465,27 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
         snapshot = await asyncio.to_thread(store.latest_snapshot, workspace_id)
         if desc is None:
             return {"exists": False, "latest_snapshot": snapshot}
-        info = await handle.query(WorkspaceLeaseWorkflow.info)
+        run = tc().get_workflow_handle(handle.id, run_id=desc.run_id)
+        info: dict[str, Any] = {
+            "stage": "released" if desc.status == WorkflowExecutionStatus.COMPLETED else desc.status.name.lower()
+        }
         files: list[dict[str, Any]] = []
-        if info.get("vm_id") and info["stage"] == "active":
-            root = store.vm_dir(info["vm_id"])
-            files = [
-                {"name": p.name, "text": p.read_text(errors="replace")[:4000]}
-                for p in sorted(root.glob("*"))
-                if p.is_file()
-            ]
+        if desc.status == WorkflowExecutionStatus.RUNNING:
+            info = await run.query(WorkspaceLeaseWorkflow.info, rpc_timeout=STATUS_TIMEOUT)
+            if info.get("vm_id") and info["stage"] == "active":
+                owner = info.get("owner_run_id", "")
+                try:
+                    files = await asyncio.to_thread(store.workspace_file_previews, info["vm_id"], owner)
+                    if not owner:
+                        # Legacy leases have no provider fence. A lease only enters
+                        # the active stage once, so confirm it stayed active during the read.
+                        latest = await run.query(WorkspaceLeaseWorkflow.info, rpc_timeout=STATUS_TIMEOUT)
+                        execution = await run.describe(rpc_timeout=STATUS_TIMEOUT)
+                        if latest["stage"] != "active" or execution.status != WorkflowExecutionStatus.RUNNING:
+                            raise StaleWorkspaceLeaseError("legacy workspace lease is no longer active")
+                except StaleWorkspaceLeaseError:
+                    info = {"stage": "releasing"}
+                    files = []
         return {
             "exists": True,
             "status": desc.status.name,
@@ -434,13 +499,15 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
     @api.post("/api/workspaces/{workspace_id}/open")
     async def open_workspace(workspace_id: str, body: OpenWorkspaceRequest) -> dict[str, bool]:
         _check_id(workspace_id, "workspace_id")
-        await agent_app.open_workspace(tc(), settings, workspace_id, idle_timeout=timedelta(seconds=body.idle_seconds))
-        return {"opened": True}
+        opened = await agent_app.open_workspace(
+            tc(), settings, workspace_id, idle_timeout=timedelta(seconds=body.idle_seconds)
+        )
+        return {"opened": opened}
 
     @api.post("/api/workspaces/{workspace_id}/files")
     async def write_file(workspace_id: str, body: FileRequest) -> dict[str, str]:
         _check_id(workspace_id, "workspace_id")
-        if not SAFE_FILE.match(body.name):
+        if not SAFE_FILE.fullmatch(body.name):
             raise HTTPException(400, "file name must be a plain name like notes.md")
         try:
             await agent_app.write_workspace_file(tc(), store, workspace_id, body.name, body.text)
@@ -466,9 +533,10 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
 
     @api.post("/api/faults")
     async def set_fault(body: FaultRequest) -> list[dict[str, Any]]:
-        if not SAFE_FILE.match(body.point) or body.mode not in ("error", "crash"):
-            raise HTTPException(400, "bad fault point or mode")
-        await asyncio.to_thread(store.set_fault, body.point, body.count, body.mode)
+        try:
+            await asyncio.to_thread(store.set_fault, body.point, body.count, body.mode)
+        except ValueError as err:
+            raise HTTPException(400, str(err)) from err
         return await faults()
 
     @api.delete("/api/faults")
@@ -476,25 +544,27 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
         await asyncio.to_thread(store.clear_faults)
         return []
 
-    async def _waiting_for_operator(workflow_id: str, run_id: str) -> bool:
+    async def _retry_target(batch_id: str):
+        workflow_id, run_id = batch_run(batch_id)
         handle = tc().get_workflow_handle(workflow_id)
         desc = await _not_found_ok(handle.describe())
-        # agent(invariant): match the run id too. An alert from an earlier run must not
-        # offer a retry to a later one.
+        # Match both the run and its currently waiting proposal.
         if desc is None or desc.status != WorkflowExecutionStatus.RUNNING or desc.run_id != run_id:
-            return False
-        state = await handle.query(MemoryConsolidationWorkflow.status)
-        return state["status"] == "waiting_for_operator"
+            return None
+        run = tc().get_workflow_handle(workflow_id, run_id=run_id)
+        state = await run.query(MemoryConsolidationWorkflow.status, rpc_timeout=STATUS_TIMEOUT)
+        return run if state["status"] == "waiting_for_operator" and state.get("waiting_batch_id") == batch_id else None
 
     @api.get("/api/alerts")
     async def alerts() -> list[dict[str, Any]]:
         found = (await asyncio.to_thread(store.alerts))[::-1]
         # A failed memory publication can be retried from its alert while the
         # run that raised it is still waiting for an operator.
-        runs = list({batch_run(a["subject"]) for a in found if a["kind"] == PUBLICATION_FAILED})
-        waiting = dict(zip(runs, await asyncio.gather(*(_waiting_for_operator(*r) for r in runs)), strict=True))
+        batches = sorted({a["subject"] for a in found if a["kind"] == PUBLICATION_FAILED})
+        targets = await asyncio.gather(*(_retry_target(batch) for batch in batches))
+        waiting = dict(zip(batches, targets, strict=True))
         for alert in found:
-            alert["can_retry"] = alert["kind"] == PUBLICATION_FAILED and waiting[batch_run(alert["subject"])]
+            alert["can_retry"] = alert["kind"] == PUBLICATION_FAILED and waiting[alert["subject"]] is not None
         return found
 
     @api.post("/api/alerts/{alert_id}/retry-publication")
@@ -503,8 +573,11 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
         alert = next((a for a in await asyncio.to_thread(store.alerts) if a["id"] == alert_id), None)
         if alert is None or alert["kind"] != PUBLICATION_FAILED:
             raise HTTPException(404, "no such memory publication alert")
-        workflow_id, _ = batch_run(alert["subject"])
-        await tc().get_workflow_handle(workflow_id).signal(MemoryConsolidationWorkflow.retry_publication)
+        batch_id = alert["subject"]
+        run = await _retry_target(batch_id)
+        if run is None:
+            raise HTTPException(409, "That alert is no longer waiting for a retry.")
+        await run.signal(MemoryConsolidationWorkflow.retry_publication, batch_id)
         return {"signaled": True}
 
     api.mount("/", RevalidatingStaticFiles(directory=STATIC_DIR, html=True), name="static")

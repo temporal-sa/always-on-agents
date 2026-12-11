@@ -8,14 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 
 import httpx
 import pytest
 
 from always_on_agents import app as agent_app
 from always_on_agents import scheduling
-from always_on_agents.agent.portfolio import example_snapshot
-from always_on_agents.domain import ConsolidationInput
+from always_on_agents.agent.portfolio import calculate, example_snapshot
+from always_on_agents.domain import ConsolidationInput, PoolConfig
 from always_on_agents.web.server import create_app
 from always_on_agents.workflows.memory import MemoryConsolidationWorkflow, consolidation_workflow_id
 
@@ -191,10 +192,35 @@ async def test_portfolio_view_marks_missing_execution_history_unknown(http, stor
     assert entry["execution"]["status"] == "UNKNOWN"
 
 
+async def test_pending_portfolio_check_is_visible_before_analysis(http, client, settings, store):
+    user = "web-delayed-portfolio"
+    handle = await agent_app.start_portfolio_check(client, settings, user, "custom-check-id", delay=timedelta(hours=1))
+
+    async def visible():
+        checks = (await _json(http, "GET", f"/api/users/{user}/portfolio"))["checks"]
+        return checks[0] if checks else None
+
+    entry = await eventually(visible)
+    assert entry["check_id"] == handle.id
+    assert entry["execution"]["starts_at"]
+    assert entry["finding"] is None and not store.portfolio_checks(user)
+    await handle.terminate()
+
+
+def test_portfolio_calculation_rejects_infinite_results():
+    snapshot = example_snapshot()
+    snapshot["positions"][0]["quantity"] = 1e308
+    with pytest.raises(ValueError, match="position value and price change must be finite"):
+        calculate(snapshot)
+
+
 async def test_session_approval_and_stream_resume(http, store):
     store.upsert_report("r1", "web-carol", "Weekly briefing", "# Weekly briefing")
     session = await _json(http, "POST", "/api/sessions", json={"user": "web-carol", "session_id": "web-carol-s1"})
     assert session["workflow_id"] == "session-web-carol-s1"
+    assert (
+        await http.post("/api/sessions", json={"user": "web-other-user", "session_id": "web-carol-s1"})
+    ).status_code == 409
 
     accepted = await _json(
         http,
@@ -214,6 +240,10 @@ async def test_session_approval_and_stream_resume(http, store):
         json={"approval_id": approval["approval_id"], "digest": "nope", "approve": True},
     )
     assert wrong.status_code == 409 and "Digest" in wrong.json()["detail"]
+    conflict = await http.post(
+        "/api/sessions/web-carol-s1/messages", json={"text": "Different work", "client_message_id": "m1"}
+    )
+    assert conflict.status_code == 409 and "already used" in conflict.json()["detail"]
     decided = await _json(
         http,
         "POST",
@@ -244,6 +274,9 @@ async def test_session_approval_and_stream_resume(http, store):
         (await asyncio.wait_for(http.get("/api/sessions/web-carol-s1/events", headers={"Last-Event-ID": "4"}), 15)).text
     )
     assert [int(i) for i, e, _ in resumed if e == "session"] == [s for s, _ in session_events if s > 4]
+    reset = _sse((await http.get("/api/sessions/web-carol-s1/events", headers={"Last-Event-ID": "5000"})).text)
+    assert reset[0][:2] == ("0", "reset")
+    assert [int(i) for i, e, _ in reset if e == "session"] == [s for s, _ in session_events]
 
     shares = [m for m in await _json(http, "GET", "/api/users/web-carol/outbox") if m["channel"].startswith("share:")]
     assert len(shares) == 1
@@ -311,6 +344,25 @@ async def test_stuck_publication_is_retried_from_its_alert(http, client, store, 
     assert (await handle.result()).revisions_published == [1]
     assert (await _json(http, "GET", "/api/alerts"))[0]["can_retry"] is False
 
+    # A new proposal on the same Workflow ID has its own alert and Run ID.
+    store.set_fault("publish_memory", 100)
+    store.record_interaction("web-gus", "Include the deadline.", "ix-web-gus-2")
+    next_run = await client.start_workflow(
+        MemoryConsolidationWorkflow.run,
+        ConsolidationInput(user_id="web-gus", batch_size=1, max_publish_attempts=1),
+        id=consolidation_workflow_id("web-gus"),
+        task_queue=settings.background_queue,
+        start_signal="interaction_recorded",
+        start_signal_args=["ix-web-gus-2"],
+    )
+    new_alert = await eventually(retryable)
+    assert new_alert["id"] != alert["id"]
+    store.clear_faults()
+    stale = await http.post(f"/api/alerts/{alert['id']}/retry-publication")
+    assert stale.status_code == 409 and store.current_memory("web-gus")[0] == 1
+    assert await _json(http, "POST", f"/api/alerts/{new_alert['id']}/retry-publication") == {"signaled": True}
+    assert (await next_run.result()).revisions_published == [2]
+
 
 async def test_workspace_through_the_api(http):
     assert (await _json(http, "GET", "/api/pool"))["running"] is False
@@ -325,6 +377,10 @@ async def test_workspace_through_the_api(http):
     await _json(http, "POST", "/api/workspaces/web-erin-ws/files", json={"name": "notes.md", "text": "hello"})
     ws = await _json(http, "GET", "/api/workspaces/web-erin-ws")
     assert ws["files"] == [{"name": "notes.md", "text": "hello"}]
+    text = "x" * 4000 + "\nthe remainder"
+    await _json(http, "POST", "/api/workspaces/web-erin-ws/files", json={"name": "notes.md", "text": text})
+    preview = (await _json(http, "GET", "/api/workspaces/web-erin-ws"))["files"][0]
+    assert preview["truncated"] and preview["text"] == text[:4000]
     await _json(http, "POST", "/api/workspaces/web-erin-ws/finish")
 
     async def released():
@@ -332,6 +388,29 @@ async def test_workspace_through_the_api(http):
         return ws if ws["stage"] == "released" else None
 
     assert (await eventually(released))["latest_snapshot"]
+
+
+async def test_workspace_view_does_not_read_the_successors_files(http, client, settings):
+    await agent_app.ensure_pool(client, settings, PoolConfig(max_vms=1, target_ready=1, tick_seconds=1))
+
+    async def opened(name):
+        url = f"/api/workspaces/{name}"
+        await _json(http, "POST", url + "/open", json={"idle_seconds": 30})
+
+        async def active():
+            value = await _json(http, "GET", url)
+            return value if value["stage"] == "active" else None
+
+        return await eventually(active)
+
+    before = await opened("web-ended")
+    await client.get_workflow_handle("workspace-web-ended").terminate()
+    after = await opened("web-successor")
+    assert after["vm_id"] == before["vm_id"]
+    await _json(http, "POST", "/api/workspaces/web-successor/files", json={"name": "current.md", "text": "current"})
+    previous = await _json(http, "GET", "/api/workspaces/web-ended")
+    assert previous["status"] == "TERMINATED"
+    assert previous["stage"] == "terminated" and previous["files"] == []
 
 
 async def test_operations_and_validation(http):

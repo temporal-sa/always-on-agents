@@ -1,9 +1,9 @@
-"""Runtime settings shared by the worker, the CLI, and the tests.
+"""Runtime settings shared by the worker, CLI, web server, and tests.
 
 Everything is read from environment variables so the same code runs against a
 local dev server or Temporal Cloud (connection settings come from Temporal's
-standard env/TOML profile loader, see ``worker.connect``). The worker and CLI
-first load a ``.env`` file from the current directory, if there is one.
+standard env/TOML profile loader, see ``worker.connect``). Each application
+entry point first loads a ``.env`` file from the current directory if present.
 """
 
 from __future__ import annotations

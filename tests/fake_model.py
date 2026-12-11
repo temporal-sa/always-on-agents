@@ -282,14 +282,14 @@ def _weekly_request(text: str) -> tuple[str, dict[str, Any]] | None:
     return "set_weekly_briefing", {
         "day_of_week": day.group(1)[:3].lower(),
         "time": f"{hour:02d}:{minute:02d}",
-        "time_zone": zone.group(1) if zone else "UTC",
+        "time_zone": zone.group(1) if zone else "America/Los_Angeles" if "pacific" in lower else "UTC",
     }
 
 
 def _delay_seconds(text: str) -> int:
-    """'in 30 seconds' -> 30, 'in 2 minutes' -> 120, otherwise 0."""
-    match = re.search(r"\bin\s+(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m)\b", text, re.IGNORECASE)
+    """Convert a fixture prompt's relative time into seconds."""
+    match = re.search(r"\bin\s+(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b", text, re.IGNORECASE)
     if not match:
         return 0
     value = int(match.group(1))
-    return value * 60 if match.group(2).lower().startswith("m") else value
+    return value * {"s": 1, "m": 60, "h": 3600}[match.group(2)[0].lower()]

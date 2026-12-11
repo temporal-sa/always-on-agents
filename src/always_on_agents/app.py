@@ -7,7 +7,7 @@ Query. None of them waits for the work itself to finish.
 Most of what makes them safe is in the Workflow ID and the conflict policy:
 
 * ``USE_EXISTING``: "make sure it is running". Starting twice is harmless
-  (``ensure_pool``, ``open_workspace``, ``start_session``).
+  (``ensure_pool``, portfolio submissions).
 * ``FAIL``: "start one, and tell me if one is already running"
   (``consolidate_now``).
 * Signal-with-start: "deliver this, starting the Workflow if needed"
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from temporalio.client import Client, WorkflowHandle
+from temporalio.client import Client, WorkflowExecutionStatus, WorkflowHandle
 from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
@@ -74,6 +74,7 @@ async def start_portfolio_check(
             PortfolioCheckInput(user_id, settings.pool_workflow_id),
             id=check_id,
             task_queue=settings.scheduled_queue,
+            memo={"user_id": user_id},
             start_delay=delay,
             id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
             id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
@@ -180,18 +181,23 @@ async def ensure_pool(client: Client, settings: Settings, config: PoolConfig | N
 
 async def open_workspace(
     client: Client, settings: Settings, workspace_id: str, *, idle_timeout: timedelta = timedelta(minutes=5)
-) -> None:
-    await client.start_workflow(
-        WorkspaceLeaseWorkflow.run,
-        LeaseInput(
-            workspace_id=workspace_id,
-            idle_timeout_seconds=int(idle_timeout.total_seconds()),
-            pool_workflow_id=settings.pool_workflow_id,
-        ),
-        id=lease_workflow_id(workspace_id),
-        task_queue=settings.background_queue,
-        id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
-    )
+) -> bool:
+    """Open a lease. Return False when the existing lease kept its settings."""
+    try:
+        await client.start_workflow(
+            WorkspaceLeaseWorkflow.run,
+            LeaseInput(
+                workspace_id=workspace_id,
+                idle_timeout_seconds=int(idle_timeout.total_seconds()),
+                pool_workflow_id=settings.pool_workflow_id,
+            ),
+            id=lease_workflow_id(workspace_id),
+            task_queue=settings.background_queue,
+            id_conflict_policy=WorkflowIDConflictPolicy.FAIL,
+        )
+    except WorkflowAlreadyStartedError:
+        return False
+    return True
 
 
 async def write_workspace_file(client: Client, store: AppStore, workspace_id: str, name: str, text: str) -> str:
@@ -207,6 +213,10 @@ def session_handle(client: Client, session_id: str) -> WorkflowHandle[SessionWor
     return client.get_workflow_handle_for(SessionWorkflow.run, f"session-{session_id}")
 
 
+class SessionConflictError(ValueError):
+    """A requested session ID is already in use and cannot be attached."""
+
+
 async def start_session(
     client: Client,
     settings: Settings,
@@ -216,27 +226,44 @@ async def start_session(
     approval_timeout: timedelta = timedelta(minutes=15),
     idle_timeout: timedelta = timedelta(hours=1),
 ) -> None:
-    await client.start_workflow(
-        SessionWorkflow.run,
-        SessionInput(
-            session_id=session_id,
-            user_id=user_id,
-            idle_timeout_seconds=int(idle_timeout.total_seconds()),
-            approval_timeout_seconds=int(approval_timeout.total_seconds()),
-        ),
-        id=f"session-{session_id}",
-        task_queue=settings.interactive_queue,
-        id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
-        id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
-    )
+    try:
+        await client.start_workflow(
+            SessionWorkflow.run,
+            SessionInput(
+                session_id=session_id,
+                user_id=user_id,
+                idle_timeout_seconds=int(idle_timeout.total_seconds()),
+                approval_timeout_seconds=int(approval_timeout.total_seconds()),
+            ),
+            id=f"session-{session_id}",
+            task_queue=settings.interactive_queue,
+            id_conflict_policy=WorkflowIDConflictPolicy.FAIL,
+            id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+        )
+    except WorkflowAlreadyStartedError:
+        existing = session_handle(client, session_id)
+        desc = await existing.describe()
+        if desc.workflow_type != "SessionWorkflow":
+            raise SessionConflictError("This session ID is already used for different work.") from None
+        if desc.status != WorkflowExecutionStatus.RUNNING:
+            raise
+        # The start event identifies the owner even when no Worker can answer a Query.
+        run = client.get_workflow_handle(existing.id, run_id=desc.run_id)
+        first = await anext(run.fetch_history_events(page_size=1))
+        (request,) = await client.data_converter.decode(
+            first.workflow_execution_started_event_attributes.input.payloads, [SessionInput]
+        )
+        if request.user_id != user_id:
+            raise SessionConflictError("This session ID belongs to a different demo user.") from None
 
 
 async def send_session_message(
     client: Client, session_id: str, client_message_id: str, text: str, mode: str = "auto"
 ) -> MessageAccepted:
     # The Update returns once the message is accepted, not when the work is done.
+    message = SendMessageInput(client_message_id, text, mode)
     return await session_handle(client, session_id).execute_update(
-        SessionWorkflow.send_message, SendMessageInput(client_message_id, text, mode), id=client_message_id
+        SessionWorkflow.send_message, message, id=f"send-{message.fingerprint()}"
     )
 
 

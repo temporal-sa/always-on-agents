@@ -13,7 +13,7 @@ uvx ruff@0.14.5 format src tests && uvx ruff@0.14.5 check src tests
 node --check src/always_on_agents/web/static/app.js
 ```
 
-- **pytest** starts a local Temporal dev server and takes about a minute.
+- **pytest** starts a local Temporal dev server. The full suite takes about two minutes.
 - **Tests never call a model:** they inject `tests/fake_model.py`, and the
   client tests use mock HTTP transports, so no API key is needed.
 - **Replay check:** a test that ends with `assert_replays(handle)` replays the

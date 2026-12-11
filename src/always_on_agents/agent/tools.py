@@ -18,7 +18,8 @@ from datetime import timedelta
 
 from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
-from temporalio.common import WorkflowIDConflictPolicy
+from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
+from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from ..config import Settings
 from ..domain import ResearchInput, ResearchOutcome, ToolCall, ToolResult
@@ -215,16 +216,19 @@ class ToolExecutor:
             raise ToolInputError("question is required")
         if self._temporal is None:
             raise ToolInputError("research is not available in this runtime")
-        # A stable ID per tool call, plus USE_EXISTING, means a retried tool call
-        # returns the job that is already running instead of starting another.
+        # A single tool call refers to one job, including after that job closes.
         job_id = f"research-{call.turn_id}-{call.tool_use_id}"
-        await self._temporal.start_workflow(
-            "ResearchWorkflow",
-            ResearchInput(user_id=call.user_id, question=question),
-            id=job_id,
-            task_queue=self._research_queue,
-            id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
-        )
+        try:
+            await self._temporal.start_workflow(
+                "ResearchWorkflow",
+                ResearchInput(user_id=call.user_id, question=question),
+                id=job_id,
+                task_queue=self._research_queue,
+                id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
+                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+            )
+        except WorkflowAlreadyStartedError:
+            pass
         return json.dumps({"job_id": job_id, "status": "started"})
 
     async def _tool_get_research_result(self, call: ToolCall) -> str:
