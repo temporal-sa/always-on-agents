@@ -61,7 +61,7 @@ async def start_turn(
     )
 
 
-# -- memory --------------------------------------------------------------------
+# -- portfolio submissions -----------------------------------------------------
 
 
 async def start_portfolio_check(
@@ -95,6 +95,9 @@ async def start_portfolio_summary(client: Client, settings: Settings, user_id: s
         )
     except WorkflowAlreadyStartedError:
         return client.get_workflow_handle(summary_id, result_type=str)
+
+
+# -- memory --------------------------------------------------------------------
 
 
 async def record_interaction(

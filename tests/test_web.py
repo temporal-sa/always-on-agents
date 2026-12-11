@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
@@ -310,10 +310,21 @@ async def test_memory_view_distinguishes_noop_and_interrupted_publication(http, 
     store.record_interaction("web-interrupted", "Lead with decisions.", "web-interrupted-ix")
     waiting = await client.start_workflow(
         MemoryConsolidationWorkflow.run,
-        ConsolidationInput(user_id="web-interrupted", pending_count=1),
+        ConsolidationInput(user_id="web-interrupted", pending_count=1, batch_size=7, max_wait_seconds=300),
         id=consolidation_workflow_id("web-interrupted"),
         task_queue=settings.background_queue,
     )
+
+    async def batching():
+        view = await _json(http, "GET", "/api/users/web-interrupted/memory")
+        state = view["workflow"]["state"]
+        return state if state["status"] == "batching" else None
+
+    state = await eventually(batching)
+    assert state["batch_size"] == 7
+    assert datetime.fromisoformat(state["batch_deadline"]) - datetime.fromisoformat(
+        state["first_pending_at"]
+    ) == timedelta(minutes=5)
     await waiting.terminate()
     memory = await _json(http, "GET", "/api/users/web-interrupted/memory")
     assert memory["workflow"]["status"] == "TERMINATED"

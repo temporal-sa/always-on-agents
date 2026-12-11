@@ -62,6 +62,8 @@ def batch_run(batch_id: str) -> tuple[str, str]:
 class MemoryConsolidationWorkflow:
     @workflow.init
     def __init__(self, request: ConsolidationInput) -> None:
+        self._batch_size = request.batch_size
+        self._max_wait = timedelta(seconds=request.max_wait_seconds)
         self._pending = request.pending_count
         self._first_pending_at: datetime | None = None
         self._flush = request.flush_now
@@ -92,10 +94,13 @@ class MemoryConsolidationWorkflow:
 
     @workflow.query
     def status(self) -> dict[str, Any]:
+        deadline = self._batch_deadline()
         return {
             "status": self._status,
             "pending": self._pending,
             "first_pending_at": self._first_pending_at.isoformat() if self._first_pending_at else None,
+            "batch_size": self._batch_size,
+            "batch_deadline": deadline.isoformat() if deadline is not None else None,
             "batches": self._batches,
             "published_revisions": self._published,
             "waiting_batch_id": self._waiting_batch_id,
@@ -109,7 +114,7 @@ class MemoryConsolidationWorkflow:
             self._first_pending_at = workflow.now()
 
         while self._pending > 0 or self._flush:
-            await self._wait_until_batch_ready(request)
+            await self._wait_until_batch_ready()
             keep_late_signals = workflow.patched("keep-signals-during-memory-batch")
             pending_at_start = self._pending
             if keep_late_signals:
@@ -175,17 +180,22 @@ class MemoryConsolidationWorkflow:
         await workflow.wait_condition(workflow.all_handlers_finished)
         return ConsolidationOutcome(request.user_id, self._published)
 
-    async def _wait_until_batch_ready(self, request: ConsolidationInput) -> None:
-        if self._flush or self._pending >= request.batch_size:
+    def _batch_deadline(self) -> datetime | None:
+        if self._first_pending_at is None:
+            return None
+        return self._first_pending_at + self._max_wait
+
+    async def _wait_until_batch_ready(self) -> None:
+        if self._flush or self._pending >= self._batch_size:
             return
-        assert self._first_pending_at is not None
-        deadline = self._first_pending_at + timedelta(seconds=request.max_wait_seconds)
+        deadline = self._batch_deadline()
+        assert deadline is not None
         remaining = deadline - workflow.now()
         self._status = "batching"
         if remaining > timedelta(0):
             try:
                 await workflow.wait_condition(
-                    lambda: self._pending >= request.batch_size or self._flush, timeout=remaining
+                    lambda: self._pending >= self._batch_size or self._flush, timeout=remaining
                 )
             except TimeoutError:
                 pass  # time limit reached: process what we have

@@ -844,7 +844,8 @@ function AssistantView(root) {
           el("li", {}, 'Ask it to do something later, like "Send me hello in 30 seconds". Its timer is a Standalone Activity with a start delay; when it fires, it wakes this session.'),
           el("li", {}, "Ask for a briefing now or later. It runs in the background and lands in the outbox (Briefings view)."),
           el("li", {}, "Ask for a briefing every week, like \"every Monday at 8am Pacific\". It sets up a Temporal Schedule you can move or cancel the same way (Briefings view)."),
-          el("li", {}, "Tell it how you like your briefings. What you say feeds memory (Memory view) and shapes the next briefing."),
+          el("li", {}, "Tell it how you like your briefings. In ", el("a", { href: "#memory" }, "Memory"),
+            ", wait for the preference to be published before requesting a new briefing."),
           el("li", {}, "Ask it to share your latest report with someone. You get an approval card: approve, deny, or let it expire."),
           el("li", {}, "While it waits for approval, send another message. It joins the running turn, or queue it instead."),
           el("li", {}, "Press Disconnect, send nothing, then Reconnect: the stream resumes from the last event you saw."),
@@ -1110,7 +1111,7 @@ function MemoryView(root) {
   root.append(
     pageHead(
       "Memory",
-      "What the assistant remembers about how you like your briefings. What you tell the assistant is the source material: messages are batched, a background Workflow prepares a revision with the model and saves it, then publishes it in one transaction. The next briefing reads the new notes.",
+      "Chat messages feed a background Workflow that prepares a memory revision and publishes it in one transaction. Briefings use the latest published revision.",
     ),
   );
 
@@ -1144,6 +1145,7 @@ function MemoryView(root) {
     const st = wf?.state;
     const published = (wf?.published_revisions || []).length > 0;
     const current = wf?.status === "RUNNING" ? st?.status : published ? "idle" : null;
+    const batching = current === "batching" && st.batch_size && st.batch_deadline;
     const stuck = current === "waiting_for_operator";
     const idx = STEPS.indexOf(stuck ? "publishing" : current);
     fill(wfBody, 
@@ -1161,6 +1163,11 @@ function MemoryView(root) {
         : null,
       st
         ? el("p", { class: "hint", style: "margin-top:8px" }, `${st.pending} pending · ${st.batches} batch${st.batches === 1 ? "" : "es"} · published revisions: ${st.published_revisions.join(", ") || "none yet"}`)
+        : null,
+      batching
+        ? el("p", { class: "hint" },
+          `Preparation starts at ${st.batch_size} pending messages or at ${fmtTime(st.batch_deadline)}, whichever comes first.`,
+          " Briefings use the previous revision until publication.")
         : null,
       wf && wf.status !== "RUNNING"
         ? el("p", { class: "hint" }, wf.status === "COMPLETED"
