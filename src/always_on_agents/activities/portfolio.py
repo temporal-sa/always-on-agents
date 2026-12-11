@@ -57,12 +57,18 @@ class PortfolioActivities:
         )
         context = check["context"]
         context["analysis"] = calculate(context["snapshot"])
-        folder = self._store.vm_dir(work.vm_id)
         key = hashlib.sha256(work.check_id.encode()).hexdigest()[:20]
         # Stable filenames make retries safe. These data files survive recycling
         # only because the Workflow records a snapshot before releasing the VM.
-        (folder / f"input-{key}.json").write_text(json.dumps(context["snapshot"], indent=2))
-        (folder / f"analysis-{key}.json").write_text(json.dumps(context["analysis"], indent=2))
+        self._store.write_workspace_files(
+            work.vm_id,
+            {
+                f"input-{key}.json": json.dumps(context["snapshot"], indent=2),
+                f"analysis-{key}.json": json.dumps(context["analysis"], indent=2),
+            },
+            f"{work.owner_run_id or work.check_id}/prepare-{work.check_id}",
+            work.owner_run_id,
+        )
         self._store.log_op("portfolio:prepare", work.check_id, activity.info().attempt)
         return context
 
@@ -88,7 +94,12 @@ class PortfolioActivities:
         # result on a storage failure, rather than run inference again.
         check = self._store.save_portfolio_finding(work.check_id, json.loads(request.model_output))
         key = hashlib.sha256(work.check_id.encode()).hexdigest()[:20]
-        (self._store.vm_dir(work.vm_id) / f"finding-{key}.json").write_text(json.dumps(check["finding"], indent=2))
+        self._store.write_workspace_files(
+            work.vm_id,
+            {f"finding-{key}.json": json.dumps(check["finding"], indent=2)},
+            f"{work.owner_run_id or work.check_id}/finding-{work.check_id}",
+            work.owner_run_id,
+        )
         self._store.log_op("portfolio:save", work.check_id, activity.info().attempt)
         return check
 

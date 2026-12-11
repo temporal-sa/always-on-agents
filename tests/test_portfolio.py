@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
@@ -13,7 +14,10 @@ from temporalio.exceptions import ApplicationError, CancelledError
 
 from always_on_agents import app, scheduling
 from always_on_agents.agent.portfolio import alert_message_id, example_snapshot
+from always_on_agents.domain import PoolConfig
+from always_on_agents.store import AppStore, StaleWorkspaceLeaseError
 from always_on_agents.workflows.portfolio import PortfolioCheckWorkflow
+from always_on_agents.workflows.workspace import WorkspaceLeaseWorkflow, lease_workflow_id
 
 from .conftest import assert_replays, eventually, running_workers
 from .fake_model import FakeModel
@@ -167,8 +171,12 @@ async def test_concurrent_checks_wait_for_exclusive_workspace_ownership(client, 
         second = await _check(client, settings, "owner-2")
 
         async def waiting():
-            pool = await client.get_workflow_handle(settings.pool_workflow_id).query("status")
-            return await second.query(PortfolioCheckWorkflow.progress) if pool["waiting_claims"] == 1 else None
+            desc = await second.describe()
+            retried = any(
+                a.activity_type.name == "claim_vm" and a.attempt >= 2 for a in desc.raw_description.pending_activities
+            )
+            progress = await second.query(PortfolioCheckWorkflow.progress)
+            return progress if retried and progress["stage"] == "claiming workspace" else None
 
         assert (await eventually(waiting))["vm_id"] is None
         assert len(store.ops("portfolio:prepare")) == 1
@@ -208,6 +216,86 @@ async def test_cancelled_analysis_saves_files_before_releasing(client, settings,
         assert store.ops("workspace:snapshot")[0]["detail"] == "2 files"
         assert store.outbox("alice") == []
         await assert_replays(check)
+
+
+async def test_cancelling_during_prepare_waits_for_file_effects_before_saving(
+    client, settings, store, workers, monkeypatch
+):
+    started, resume = threading.Event(), threading.Event()
+    pin_check = AppStore.pin_portfolio_check
+
+    def paused_prepare(self, *args):
+        check = pin_check(self, *args)
+        started.set()
+        assert resume.wait(10), "test did not release portfolio preparation"
+        return check
+
+    monkeypatch.setattr(AppStore, "pin_portfolio_check", paused_prepare)
+    await app.ensure_pool(client, settings, FAST)
+    check = await _check(client, settings, "cancel-during-prepare")
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        await check.cancel()
+        await asyncio.sleep(0.2)
+        assert store.ops("workspace:snapshot") == []
+        assert store.ops("vm:recycle") == []
+    finally:
+        resume.set()
+    with pytest.raises(WorkflowFailureError) as err:
+        await check.result()
+    assert isinstance(err.value.cause, CancelledError)
+    assert store.ops("workspace:snapshot")[0]["detail"] == "2 files"
+    assert store.outbox("alice") == []
+    await assert_replays(check)
+
+
+async def test_terminated_prepare_cannot_write_into_a_reassigned_vm(client, settings, store, workers, monkeypatch):
+    started, resume, fenced = threading.Event(), threading.Event(), threading.Event()
+    pin_check, write_files = AppStore.pin_portfolio_check, AppStore.write_workspace_files
+    check_id = "terminated-during-prepare"
+
+    def paused_prepare(self, *args):
+        check = pin_check(self, *args)
+        if args[0] == check_id:
+            started.set()
+            assert resume.wait(15), "test did not release the terminated attempt"
+        return check
+
+    def observed_write(self, vm_id, files, operation_id, owner_run_id=""):
+        try:
+            return write_files(self, vm_id, files, operation_id, owner_run_id)
+        except StaleWorkspaceLeaseError:
+            if operation_id.endswith(check_id):
+                fenced.set()
+            raise
+
+    monkeypatch.setattr(AppStore, "pin_portfolio_check", paused_prepare)
+    monkeypatch.setattr(AppStore, "write_workspace_files", observed_write)
+    await app.ensure_pool(
+        client, settings, PoolConfig(target_ready=1, max_vms=1, max_creates_per_window=1, tick_seconds=1)
+    )
+    check = await _check(client, settings, check_id)
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        vm_id = (await check.query(PortfolioCheckWorkflow.progress))["vm_id"]
+        await check.terminate("simulate termination while provider code is still running")
+        await app.open_workspace(client, settings, "successor", idle_timeout=timedelta(minutes=10))
+        fresh = client.get_workflow_handle_for(WorkspaceLeaseWorkflow.run, lease_workflow_id("successor"))
+
+        async def active_successor():
+            info = await fresh.query(WorkspaceLeaseWorkflow.info)
+            return info if info["stage"] == "active" else None
+
+        assert (await eventually(active_successor))["vm_id"] == vm_id
+        await app.write_workspace_file(client, store, "successor", "new.txt", "successor data")
+    finally:
+        resume.set()
+    assert await asyncio.to_thread(fenced.wait, 5)
+    assert {p.name for p in store.vm_dir(vm_id).iterdir()} == {"new.txt"}
+    assert (store.vm_dir(vm_id) / "new.txt").read_text() == "successor data"
+    await fresh.signal(WorkspaceLeaseWorkflow.finish)
+    await fresh.result()
+    await assert_replays(fresh)
 
 
 async def test_two_schedules_have_independent_policies_and_are_editable(client, settings, store, workers):

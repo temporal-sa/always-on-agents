@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import asdict, is_dataclass
 from typing import Any
 
 from temporalio.exceptions import ApplicationError
@@ -17,6 +18,61 @@ from ..domain import ModelResponse, ToolResult
 # Blocks that must not be echoed back if they appear before a mid-output
 # fallback boundary (see the Claude API refusal-fallback docs).
 _PRE_FALLBACK_DROP = {"thinking", "redacted_thinking", "tool_use"}
+
+# Leave room for prompts, metadata, and several payloads in one server request.
+# These are teaching-sample budgets, deliberately below Temporal's payload limit.
+RECENT_CONTEXT_BYTES = 128 * 1024
+ACTIVE_CONTEXT_BYTES = 256 * 1024
+MODEL_REQUEST_BYTES = 384 * 1024
+ACTIVITY_RESULT_BYTES = 64 * 1024
+APPROVAL_REPORT_BYTES = 32 * 1024
+TOOL_CALL_BYTES = 128 * 1024
+
+
+def serialized_size(value: Any) -> int:
+    """Count the JSON bytes the default Temporal converter will serialize."""
+    return len(
+        json.dumps(
+            value,
+            default=lambda item: asdict(item) if is_dataclass(item) else _unsupported(item),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    )
+
+
+def _unsupported(value: Any) -> Any:
+    raise TypeError(f"Cannot measure payload of type {type(value).__name__}")
+
+
+def require_payload_budget(value: Any, limit: int, label: str) -> None:
+    if serialized_size(value) > limit:
+        budget = f"{limit // 1024} KiB" if limit >= 1024 else f"{limit} bytes"
+        raise ApplicationError(
+            f"{label} exceeds this sample's {budget} payload budget. Use a smaller request or result.",
+            type="PayloadTooLarge",
+            non_retryable=True,
+        )
+
+
+def trim_completed_turns(messages: list[dict[str, Any]], limit: int, *, preserve_from: int | None = None) -> int:
+    """Evict whole oldest turns, never splitting an active tool-use/result exchange.
+
+    Session turns begin with a plain user string. Block-list user messages are
+    tool results and joined text belonging to that same turn. ``preserve_from``
+    protects the current turn until it finishes; an oversized active turn fails.
+    """
+    removed = 0
+    while messages and serialized_size(messages) > limit:
+        starts = [i for i, m in enumerate(messages) if m["role"] == "user" and isinstance(m["content"], str)]
+        boundary = starts[1] if len(starts) > 1 else len(messages)
+        if preserve_from is not None and boundary > preserve_from:
+            require_payload_budget(messages, limit, "Active agent context")
+        del messages[:boundary]
+        removed += boundary
+        if preserve_from is not None:
+            preserve_from -= boundary
+    return removed
 
 
 def tool_uses(content: list[dict[str, Any]]) -> list[dict[str, Any]]:

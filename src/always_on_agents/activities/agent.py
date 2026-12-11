@@ -26,6 +26,13 @@ from temporalio import activity
 from temporalio.client import Client
 from temporalio.service import RPCError, RPCStatusCode
 
+from ..agent.messages import (
+    ACTIVITY_RESULT_BYTES,
+    APPROVAL_REPORT_BYTES,
+    MODEL_REQUEST_BYTES,
+    TOOL_CALL_BYTES,
+    require_payload_budget,
+)
 from ..agent.prompts import BRIEFING_SYSTEM, BRIEFING_TOOLS
 from ..agent.runtime import AgentRuntime
 from ..agent.tools import ToolExecutor
@@ -101,9 +108,11 @@ class AgentActivities:
 
     @activity.defn
     async def call_model(self, request: ModelRequest) -> ModelResponse:
+        require_payload_budget(request, MODEL_REQUEST_BYTES, "Model request")
         await asyncio.to_thread(self._store.maybe_fail, "model_call")
         async with heartbeating(lambda: request.log_key):
             response = await self._model.complete(request)
+        require_payload_budget(response, ACTIVITY_RESULT_BYTES, "Model response")
         # Fault point for drills: the expensive call finished, but the worker
         # dies before Temporal records the result.
         await asyncio.to_thread(self._store.maybe_fail, "after_model_call")
@@ -111,8 +120,11 @@ class AgentActivities:
 
     @activity.defn
     async def run_tool(self, call: ToolCall) -> ToolResult:
+        require_payload_budget(call, TOOL_CALL_BYTES, "Tool request")
         async with heartbeating(lambda: call.name):
-            return await self._tools().execute(call)
+            result = await self._tools().execute(call)
+        require_payload_budget(result, ACTIVITY_RESULT_BYTES, "Tool response")
+        return result
 
     @activity.defn
     def prepare_report_share(self, user_id: str) -> dict[str, str] | None:
@@ -121,7 +133,9 @@ class AgentActivities:
         The Activity result fixes the content in session history, so editing
         the report or preparing another one cannot change a pending approval.
         """
-        return self._store.latest_report(user_id)
+        report = self._store.latest_report(user_id)
+        require_payload_budget(report, APPROVAL_REPORT_BYTES, "Report prepared for approval")
+        return report
 
     @activity.defn
     def deliver_message(self, request: DeliveryRequest) -> bool:
