@@ -207,6 +207,7 @@ class VmRecord:
     status: str  # "ready" | "claimed"
     owner_workspace: str | None = None
     owner_workflow_id: str | None = None
+    owner_run_id: str | None = None
 
 
 @dataclass
@@ -235,6 +236,7 @@ class ClaimRequest:
     workspace_id: str
     owner_workflow_id: str
     pool_workflow_id: str = ""
+    owner_run_id: str = ""
 
 
 @dataclass
@@ -242,6 +244,16 @@ class ReleaseRequest:
     workspace_id: str
     vm_id: str
     owner_workflow_id: str = ""
+    owner_run_id: str = ""
+
+
+@dataclass
+class RecycleRequest:
+    vm_id: str
+    owner_workflow_id: str = ""
+    owner_run_id: str = ""
+    workspace_id: str = ""
+    preserve_files: bool = False
 
 
 @dataclass
@@ -254,6 +266,7 @@ class OrphanCheck:
     # vm_id -> owner workflow id
     claims: dict[str, str]
     known_vm_ids: list[str]
+    owner_run_ids: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -283,6 +296,7 @@ class SnapshotRequest:
     workspace_id: str
     vm_id: str
     snapshot_id: str
+    owner_run_id: str = ""
 
 
 @dataclass
@@ -295,6 +309,7 @@ class SnapshotResult:
 class RestoreRequest:
     workspace_id: str
     vm_id: str
+    owner_run_id: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -417,6 +432,7 @@ class PortfolioWork:
     check_id: str
     user_id: str
     vm_id: str
+    owner_run_id: str = ""
 
 
 @dataclass

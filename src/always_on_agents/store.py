@@ -74,6 +74,12 @@ CREATE TABLE IF NOT EXISTS snapshots (
 CREATE TABLE IF NOT EXISTS workspace_writes (
     operation_id TEXT PRIMARY KEY, vm_id TEXT NOT NULL, name TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workspace_leases (
+    owner_run_id TEXT PRIMARY KEY, vm_id TEXT NOT NULL, owner_workflow_id TEXT NOT NULL,
+    status TEXT NOT NULL, restored INTEGER NOT NULL DEFAULT 0, restored_snapshot TEXT,
+    has_writes INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS workspace_one_active_lease ON workspace_leases(vm_id) WHERE status = 'active';
 CREATE TABLE IF NOT EXISTS portfolio_sources (
     user_id TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL
 );
@@ -99,6 +105,10 @@ class DeliveryRejectedError(ValueError):
 # agent(constraint): workflows/memory.py names this class as a string in its retry policy.
 class StaleBatchError(RuntimeError):
     """The memory changed since a batch was prepared; its proposal can't be published."""
+
+
+class StaleWorkspaceLeaseError(RuntimeError):
+    """A delayed operation no longer owns the VM it would mutate."""
 
 
 def now_iso() -> str:
@@ -591,65 +601,188 @@ class AppStore:
         with self._tx() as conn:
             conn.execute("UPDATE vms SET healthy = 0 WHERE vm_id = ?", (vm_id,))
 
-    def destroy_vm(self, vm_id: str) -> None:
+    def destroy_vm(self, vm_id: str) -> bool:
         with self._tx() as conn:
+            lease = conn.execute(
+                "SELECT owner_run_id FROM workspace_leases WHERE vm_id = ? AND status = 'active'", (vm_id,)
+            ).fetchone()
+            if lease:
+                return False
             conn.execute("UPDATE vms SET status = 'destroyed' WHERE vm_id = ?", (vm_id,))
-        shutil.rmtree(self.vm_dir(vm_id).parent, ignore_errors=True)
+            shutil.rmtree(self.vm_dir(vm_id).parent, ignore_errors=True)
+        return True
 
     def wipe_vm(self, vm_id: str) -> None:
-        shutil.rmtree(self.vm_dir(vm_id), ignore_errors=True)
-        self.vm_dir(vm_id).mkdir(parents=True, exist_ok=True)
+        # Old recorded recycle Activities carry no generation. They must not
+        # wipe a VM that has since entered a generation-aware lease.
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM workspace_leases WHERE vm_id = ?", (vm_id,)).fetchone():
+                return
+            shutil.rmtree(self.vm_dir(vm_id), ignore_errors=True)
+            self.vm_dir(vm_id).mkdir(parents=True, exist_ok=True)
 
-    def write_workspace_file(self, vm_id: str, name: str, text: str, operation_id: str) -> str:
+    def activate_workspace_lease(self, vm_id: str, owner_workflow_id: str, owner_run_id: str) -> bool:
+        """Publish an allocation unless an earlier cleanup already revoked it."""
+        if not owner_run_id:
+            return True
+        with self._tx() as conn:
+            vm = conn.execute("SELECT status FROM vms WHERE vm_id = ?", (vm_id,)).fetchone()
+            if vm is None or vm[0] != "running":
+                return False
+            prior = conn.execute(
+                "SELECT status, vm_id FROM workspace_leases WHERE owner_run_id = ?", (owner_run_id,)
+            ).fetchone()
+            current = conn.execute(
+                "SELECT owner_run_id FROM workspace_leases WHERE vm_id = ? AND status = 'active'", (vm_id,)
+            ).fetchone()
+            if prior and (prior["status"] != "active" or prior["vm_id"] != vm_id):
+                return False
+            if current and current[0] != owner_run_id:
+                return False
+            conn.execute(
+                "INSERT OR IGNORE INTO workspace_leases (owner_run_id, vm_id, owner_workflow_id, status) VALUES (?, ?, ?, 'active')",
+                (owner_run_id, vm_id, owner_workflow_id),
+            )
+        return True
+
+    def recycle_workspace_vm(
+        self,
+        vm_id: str,
+        owner_workflow_id: str,
+        owner_run_id: str,
+        *,
+        workspace_id: str = "",
+        preserve_files: bool = False,
+    ) -> bool:
+        """Commit preservation and revocation before wiping an old allocation."""
+        with self._tx() as conn:
+            current = conn.execute(
+                "SELECT * FROM workspace_leases WHERE vm_id = ? AND status = 'active'", (vm_id,)
+            ).fetchone()
+            if owner_run_id:
+                conn.execute(
+                    "INSERT INTO workspace_leases (owner_run_id, vm_id, owner_workflow_id, status) VALUES (?, ?, ?, 'revoked')"
+                    " ON CONFLICT(owner_run_id) DO UPDATE SET status = 'revoked'",
+                    (owner_run_id, vm_id, owner_workflow_id),
+                )
+            if current and current["owner_run_id"] != owner_run_id:
+                return False
+            if preserve_files and workspace_id and current and (current["restored"] or current["has_writes"]):
+                self._snapshot_workspace_locked(conn, workspace_id, vm_id, f"orphan-{owner_run_id}")
+        # The saved snapshot and revoke tombstone must survive a crash during
+        # wiping. A retry then keeps the recorded snapshot instead of copying
+        # a partly emptied VM over its only durable copy.
+        with self._tx() as conn:
+            current = conn.execute(
+                "SELECT owner_run_id FROM workspace_leases WHERE vm_id = ? AND status = 'active'", (vm_id,)
+            ).fetchone()
+            if current:
+                return False
+            try:
+                shutil.rmtree(self.vm_dir(vm_id))
+            except FileNotFoundError:
+                pass
+            self.vm_dir(vm_id).mkdir(parents=True, exist_ok=True)
+        return True
+
+    @staticmethod
+    def _require_workspace_lease(conn: sqlite3.Connection, vm_id: str, owner_run_id: str) -> None:
+        current = conn.execute(
+            "SELECT owner_run_id FROM workspace_leases WHERE vm_id = ? AND status = 'active'", (vm_id,)
+        ).fetchone()
+        fenced = conn.execute("SELECT 1 FROM workspace_leases WHERE vm_id = ?", (vm_id,)).fetchone()
+        if (owner_run_id and (current is None or current[0] != owner_run_id)) or (not owner_run_id and fenced):
+            raise StaleWorkspaceLeaseError(f"workspace operation no longer owns {vm_id}")
+
+    def write_workspace_file(self, vm_id: str, name: str, text: str, operation_id: str, owner_run_id: str = "") -> str:
         """Write once per accepted lease Update, even after an unrecorded completion."""
+        self.write_workspace_files(vm_id, {name: text}, operation_id, owner_run_id)
+        return str((self.vm_dir(vm_id) / name).resolve())
+
+    def write_workspace_files(
+        self, vm_id: str, files: dict[str, str], operation_id: str, owner_run_id: str = ""
+    ) -> None:
+        """Fence file effects with recycling under the local provider's lock."""
         root = self.vm_dir(vm_id).resolve()
-        path = (root / name).resolve()
-        if not name or path.parent != root or name in (".", ".."):
-            raise ValueError("file name must stay inside the workspace")
+        for name in files:
+            if not name or (root / name).resolve().parent != root or name in (".", ".."):
+                raise ValueError("file name must stay inside the workspace")
         with self._tx() as conn:
             done = conn.execute("SELECT 1 FROM workspace_writes WHERE operation_id = ?", (operation_id,)).fetchone()
             if done is None:
-                path.write_text(text)
+                self._require_workspace_lease(conn, vm_id, owner_run_id)
+                for name, text in files.items():
+                    (root / name).write_text(text)
                 conn.execute(
                     "INSERT INTO workspace_writes (operation_id, vm_id, name) VALUES (?, ?, ?)",
-                    (operation_id, vm_id, name),
+                    (operation_id, vm_id, ",".join(sorted(files))),
                 )
-        return str(path)
+                if owner_run_id:
+                    conn.execute("UPDATE workspace_leases SET has_writes = 1 WHERE owner_run_id = ?", (owner_run_id,))
 
     # -- snapshot storage ---------------------------------------------------
 
     def snapshot_dir(self, workspace_id: str, snapshot_id: str) -> Path:
         return self.data_dir / "snapshots" / workspace_id / snapshot_id
 
-    def snapshot_workspace(self, workspace_id: str, vm_id: str, snapshot_id: str) -> int:
+    def snapshot_workspace(self, workspace_id: str, vm_id: str, snapshot_id: str, owner_run_id: str = "") -> int | None:
         """Copy the VM's workspace to durable storage. Idempotent per snapshot_id."""
-        with self._conn() as conn:
+        with self._tx() as conn:
             row = conn.execute("SELECT files FROM snapshots WHERE snapshot_id = ?", (snapshot_id,)).fetchone()
+            if row:
+                return row["files"]
+            self._require_workspace_lease(conn, vm_id, owner_run_id)
+            if owner_run_id:
+                lease = conn.execute(
+                    "SELECT restored, has_writes FROM workspace_leases WHERE owner_run_id = ?", (owner_run_id,)
+                ).fetchone()
+                if not lease["restored"] and not lease["has_writes"]:
+                    return None  # Keep the prior good snapshot when restoration never ran.
+            return self._snapshot_workspace_locked(conn, workspace_id, vm_id, snapshot_id)
+
+    def _snapshot_workspace_locked(
+        self, conn: sqlite3.Connection, workspace_id: str, vm_id: str, snapshot_id: str
+    ) -> int:
+        row = conn.execute("SELECT files FROM snapshots WHERE snapshot_id = ?", (snapshot_id,)).fetchone()
         if row:
             return row["files"]
         target = self.snapshot_dir(workspace_id, snapshot_id)
         shutil.rmtree(target, ignore_errors=True)
         shutil.copytree(self.vm_dir(vm_id), target)
         files = sum(1 for p in target.rglob("*") if p.is_file())
-        with self._tx() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO snapshots (snapshot_id, workspace_id, vm_id, files, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (snapshot_id, workspace_id, vm_id, files, now_iso()),
-            )
+        conn.execute(
+            "INSERT INTO snapshots (snapshot_id, workspace_id, vm_id, files, created_at) VALUES (?, ?, ?, ?, ?)",
+            (snapshot_id, workspace_id, vm_id, files, now_iso()),
+        )
         return files
 
     def latest_snapshot(self, workspace_id: str) -> str | None:
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT snapshot_id FROM snapshots WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 1",
+                "SELECT snapshot_id FROM snapshots WHERE workspace_id = ? ORDER BY rowid DESC LIMIT 1",
                 (workspace_id,),
             ).fetchone()
         return row["snapshot_id"] if row else None
 
-    def restore_workspace(self, workspace_id: str, vm_id: str) -> str | None:
-        snapshot_id = self.latest_snapshot(workspace_id)
-        self.wipe_vm(vm_id)
-        if snapshot_id:
-            shutil.copytree(self.snapshot_dir(workspace_id, snapshot_id), self.vm_dir(vm_id), dirs_exist_ok=True)
-        return snapshot_id
+    def restore_workspace(self, workspace_id: str, vm_id: str, owner_run_id: str = "") -> str | None:
+        with self._tx() as conn:
+            self._require_workspace_lease(conn, vm_id, owner_run_id)
+            restored = conn.execute(
+                "SELECT restored, restored_snapshot FROM workspace_leases WHERE owner_run_id = ?", (owner_run_id,)
+            ).fetchone()
+            if owner_run_id and restored and restored["restored"]:
+                return restored["restored_snapshot"]
+            row = conn.execute(
+                "SELECT snapshot_id FROM snapshots WHERE workspace_id = ? ORDER BY rowid DESC LIMIT 1", (workspace_id,)
+            ).fetchone()
+            snapshot_id = row[0] if row else None
+            shutil.rmtree(self.vm_dir(vm_id), ignore_errors=True)
+            self.vm_dir(vm_id).mkdir(parents=True, exist_ok=True)
+            if snapshot_id:
+                shutil.copytree(self.snapshot_dir(workspace_id, snapshot_id), self.vm_dir(vm_id), dirs_exist_ok=True)
+            if owner_run_id:
+                conn.execute(
+                    "UPDATE workspace_leases SET restored = 1, restored_snapshot = ? WHERE owner_run_id = ?",
+                    (snapshot_id, owner_run_id),
+                )
+            return snapshot_id

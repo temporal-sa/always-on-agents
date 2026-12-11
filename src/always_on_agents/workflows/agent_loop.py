@@ -37,7 +37,19 @@ from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from ..activities.agent import AgentActivities
-    from ..agent.messages import check_stop_reason, final_text, replayable, tool_result_block, tool_uses
+    from ..agent.messages import (
+        ACTIVE_CONTEXT_BYTES,
+        ACTIVITY_RESULT_BYTES,
+        MODEL_REQUEST_BYTES,
+        TOOL_CALL_BYTES,
+        check_stop_reason,
+        final_text,
+        replayable,
+        require_payload_budget,
+        tool_result_block,
+        tool_uses,
+        trim_completed_turns,
+    )
     from ..agent.prompts import APPROVAL_REQUIRED, DEFAULT_TOOL_TIMEOUT, TOOL_TIMEOUTS
     from ..domain import ModelRequest, ToolCall, ToolResult
 
@@ -57,7 +69,9 @@ TOOL_RETRY = RetryPolicy(
 ApprovalGate = Callable[[ToolCall], Awaitable[ToolResult]]
 
 
-async def execute_tool(call: ToolCall) -> ToolResult:
+async def execute_tool(call: ToolCall, *, bounded: bool = False) -> ToolResult:
+    if bounded:
+        require_payload_budget(call, TOOL_CALL_BYTES, "Tool request")
     return await workflow.execute_activity_method(
         AgentActivities.run_tool,
         call,
@@ -81,6 +95,7 @@ class WorkflowAgentLoop:
         drain_joined: Callable[[], list[dict[str, Any]]] | None = None,
         local_tools: dict[str, ApprovalGate] | None = None,
         max_iterations: int = 12,
+        bounded_context: bool = False,
     ) -> None:
         self._purpose = purpose
         self._system = system
@@ -92,22 +107,29 @@ class WorkflowAgentLoop:
         # Tools the calling Workflow handles itself (for example, a session's timers).
         self._local_tools = local_tools or {}
         self._max_iterations = max_iterations
+        self._bounded_context = bounded_context
         self.model_calls = 0
         self.tools_called: list[str] = []
 
     async def run(self, messages: list[dict[str, Any]]) -> str:
+        active_start = len(messages) - 1
         for _ in range(self._max_iterations):
+            if self._bounded_context:
+                active_start -= trim_completed_turns(messages, ACTIVE_CONTEXT_BYTES, preserve_from=active_start)
+            request = ModelRequest(
+                purpose=self._purpose,
+                system=self._system,
+                messages=messages,
+                tools=self._tools,
+                # agent(invariant): the same call gets the same key on every attempt, which is
+                # how the operation log shows a repeat. agent/runtime.py uses the same format.
+                log_key=f"{self._turn_id}#{self.model_calls}",
+            )
+            if self._bounded_context:
+                require_payload_budget(request, MODEL_REQUEST_BYTES, "Model request")
             response = await workflow.execute_activity_method(
                 AgentActivities.call_model,
-                ModelRequest(
-                    purpose=self._purpose,
-                    system=self._system,
-                    messages=messages,
-                    tools=self._tools,
-                    # agent(invariant): the same call gets the same key on every attempt, which is
-                    # how the operation log shows a repeat. agent/runtime.py uses the same format.
-                    log_key=f"{self._turn_id}#{self.model_calls}",
-                ),
+                request,
                 start_to_close_timeout=timedelta(minutes=5),
                 heartbeat_timeout=HEARTBEAT_TIMEOUT,
                 retry_policy=MODEL_RETRY,
@@ -115,8 +137,16 @@ class WorkflowAgentLoop:
             )
             self.model_calls += 1
             check_stop_reason(response)
+            if self._bounded_context:
+                require_payload_budget(response, ACTIVITY_RESULT_BYTES, "Model response")
             messages.append({"role": "assistant", "content": replayable(response.content)})
             uses = tool_uses(response.content)
+            if self._bounded_context and len(uses) > 8:
+                raise ApplicationError(
+                    "This sample permits at most 8 tool calls per model response.",
+                    type="PayloadTooLarge",
+                    non_retryable=True,
+                )
             if not uses:
                 return final_text(response.content)
             self.tools_called += [u["name"] for u in uses]
@@ -142,4 +172,4 @@ class WorkflowAgentLoop:
             if self._approval_gate is None:
                 return ToolResult(call.tool_use_id, f"{call.name} is not available here.", is_error=True)
             return await self._approval_gate(call)
-        return await execute_tool(call)
+        return await execute_tool(call, bounded=self._bounded_context)

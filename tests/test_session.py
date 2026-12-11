@@ -247,19 +247,20 @@ async def test_timer_accepted_while_closing_is_not_lost(client, settings, store,
 
     monkeypatch.setattr(AppStore, "record_interaction", slow_record)
     await app.start_session(client, settings, "closing-timer", "closing-timer")
-    await app.send_session_message(client, "closing-timer", "m1", "hello")
+    await app.send_session_message(client, "closing-timer", "m1", 'Send me "standup" in 60 seconds')
     handle = app.session_handle(client, "closing-timer")
     try:
         assert await asyncio.to_thread(started.wait, 5)
         await eventually(lambda: _event(client, "closing-timer", "assistant"))
+        timer = (await app.session_status(client, "closing-timer")).pending_timers[0]
         await handle.signal("close")
         await eventually(lambda: _event(client, "closing-timer", "session_closed"))
-        await handle.signal("timer_fired", WakeUp("session-closing-timer", "closing-timer", "late-timer", "standup"))
+        await handle.signal("timer_fired", WakeUp("session-closing-timer", "closing-timer", timer.timer_id, timer.note))
     finally:
         resume.set()
     await handle.result()
     replies = await _events_of(client, "closing-timer", "assistant")
-    assert len(replies) == 2 and replies[-1].text == "Reminder: standup"
+    assert len(replies) == 2 and replies[-1].text == "standup"
     await assert_replays(handle)
 
 

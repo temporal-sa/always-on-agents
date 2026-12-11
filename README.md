@@ -30,7 +30,7 @@ through Amazon Bedrock, or on OpenAI models (see [Model providers](#model-provid
 | | **A Workflow implementing a tool:** it returns a job id, and the agent collects the result later. | `ResearchWorkflow`, tools `start_research` / `get_research_result` in [`agent/tools.py`](src/always_on_agents/agent/tools.py) |
 | | Separate task queues for interactive, scheduled, and background work. | [`config.py`](src/always_on_agents/config.py), [`worker.py`](src/always_on_agents/worker.py) |
 | Manage the workspace between turns | A hot-pool controller: ready VMs, claims, health checks, orphan cleanup, rate-limited creation, Continue-As-New. | [`workflows/workspace.py`](src/always_on_agents/workflows/workspace.py) `WorkspacePoolWorkflow` |
-| | Portfolio checks claim a workspace exclusively, restore earlier files, run analysis code, save input/calculation/finding files, snapshot, then release. A second check for the same user waits for ownership. | `PortfolioCheckWorkflow`, `PortfolioActivities.prepare_portfolio_check` |
+| | Portfolio checks claim a workspace exclusively, restore earlier files, run analysis code, save input/calculation/finding files, snapshot, then release. A second check for the same user retries its claim without holding up another workspace. | `PortfolioCheckWorkflow`, `PortfolioActivities.prepare_portfolio_check` |
 | | Save-and-release: wait until idle, save files, record it, then release the VM. Restore when work returns. | `WorkspaceLeaseWorkflow` |
 | Update memory after the conversation ends | Batch by count or time. Preparation saves a proposal under a stable batch id; publication commits it with its coverage in one transaction. | [`workflows/memory.py`](src/always_on_agents/workflows/memory.py), [`activities/memory.py`](src/always_on_agents/activities/memory.py), [`store.py`](src/always_on_agents/store.py) `publish_batch` |
 | | A fixed Workflow ID per user with the Fail conflict policy, plus a nightly Schedule with Skip overlap. | [`app.py`](src/always_on_agents/app.py) `consolidate_now`, `ensure_nightly_memory_schedule` |
@@ -63,11 +63,13 @@ flowchart LR
     memory --> analysis
 ```
 
-The Workflow Worker runs orchestration; Activity Workers call the model and
-the application's systems. One development process polls all three queues;
-separate processes can poll interactive, scheduled, and background queues.
-The application still supplies its agent runtime, model clients, stores,
-compute and delivery adapters, and authorization rules.
+Run `uv run agent-worker` to start the sample's single worker process. It
+creates one Python SDK Worker per task queue and registers both Workflows and
+Activities on each. The three queues show how the application routes
+interactive work, scheduled work, and background maintenance. They share the
+same process and local data directory. The application supplies its agent
+runtime, model clients, storage, compute and delivery adapters, and authorization
+rules.
 
 The portfolio check uses fixed Workflow steps around one model call. The
 briefing example remains alongside it to compare a whole turn in one Activity
@@ -505,18 +507,25 @@ After 20 idle seconds, `agent workspace status ws1` shows `released`.
 VM went back to the pool. Open `ws1` again, and `agent ops --op
 workspace:restore` shows the files restored from that snapshot.
 
-File edits go through an Update on the lease. An accepted edit finishes before
-the snapshot starts, even if the idle deadline or a finish request arrives
-during the write. Once saving begins, new edits are rejected.
+The pool answers each claim Update immediately. When the workspace or pool is
+busy, Temporal retries the caller's claim Activity. The pool can serve other
+workspaces and Continue-As-New while those callers wait. Older callers retain
+the original handler for replay compatibility.
+
+File edits go through an Update on the lease. The lease drains accepted writes
+before snapshotting on idle, finish, or graceful cancellation. It rejects new
+edits once saving starts. Each allocation uses the owner's Workflow Run ID, so
+a late write, release, or cleanup from an earlier run cannot affect a successor.
 
 To exercise cleanup:
 
 - `agent vm leak` creates a VM the pool never recorded. The controller
   destroys it on its next tick.
-- `agent vm break <vm_id>` makes a VM fail its next health check; the
+- `agent vm break <vm_id>` makes a ready VM fail its next health check. The
   controller replaces it.
-- `temporal workflow terminate -w workspace-ws1` leaves a claimed VM without
-  an owner; the controller reclaims it.
+- `temporal workflow terminate -w workspace-ws1` stops the lease immediately.
+  The pool detects the orphan and attempts to preserve its files before reuse.
+  Use graceful cancellation when you need the lease to run its own cleanup.
 
 ## Design notes
 
@@ -535,8 +544,9 @@ Activity more than once, so every side effect carries a key:
 | Chat source interaction | session Workflow ID plus client message ID, whether the message starts, joins, or queues for a turn |
 | Research job | `research-{turn_id}-{tool_use_id}` with `USE_EXISTING` |
 | VM creation | a request id generated by the pool; the provider deduplicates on it |
-| Workspace save | `{workspace_id}-{run_id}` |
-| Workspace file edit | lease Run ID plus Update ID; accepted edits finish before snapshot and release |
+| Workspace ownership | the owner Workflow Run ID fences file operations and cleanup through the local provider |
+| Workspace save | a stable snapshot ID for the owner run |
+| Workspace file edit | lease Run ID plus Update ID. Accepted edits finish before snapshot and release. |
 | Memory batch | `{workflow_id}/{run_id}/batch-{n}`: a retry reloads the same snapshot and saved proposal |
 | Memory publication | one transaction that also checks the base revision. Publishing twice returns the first result; a stale batch is never published. |
 
@@ -562,11 +572,12 @@ specific histories; they do not prove compatibility with every older run.
 An approval already pending from code that did not pin report content is
 rejected safely at execution and needs a fresh request before it can share.
 
-**Payload growth.** The fine-grained loop sends the whole conversation to each
-`call_model` Activity, and sessions keep it in Workflow state. That is fine at
-this scale. For long sessions, store transcripts outside Temporal and pass
-references. Sessions, the pool, and memory Workflows already use
-Continue-As-New to keep each run's history bounded.
+**Session context.** The session keeps a byte-bounded window of recent complete
+turns and recent events. The agent loop keeps the current turn's tool calls and
+results together. Payload checks catch oversized inputs and results before they
+can stall the Workflow. Continue-As-New carries the bounded state, including
+pending messages and timers. Accepted user messages still feed the separate
+memory Workflow after their turns leave the recent context window.
 
 **Cost.** A scheduled wake-up as a Standalone Activity is one billable Action
 on Temporal Cloud, before retries. A Workflow that only starts one Activity is
@@ -627,5 +638,8 @@ cover:
 - joined corrections reaching memory exactly once, and large backlogs draining across multiple batches
 - saved memory proposals reused after an unrecorded preparation completion
 - workspace edits finishing before snapshot/release, with persistent write deduplication
+- workspace claims progressing for unrelated users during a busy or canceled claim
+- save-before-release on cancellation and protection against stale workspace owners
+- bounded session context and pending work across Continue-As-New
 - failed, interrupted, and unknown execution states shown separately from saved findings or published memory
 - replay of captured session, memory, and workspace histories from the original sample

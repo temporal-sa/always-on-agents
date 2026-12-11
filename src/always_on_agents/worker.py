@@ -1,15 +1,9 @@
-"""Worker process: polls the interactive, scheduled, and background task queues.
+"""One process runs the sample's Workflows and Activities on all three task queues.
 
-Run one process for everything during development, or one per queue in
-production so each can scale on its own:
-
-    uv run agent-worker                        # all three queues
-    uv run agent-worker --queue agent-scheduled
-
-A worker is just a process that polls task queues and runs whatever Workflow
-and Activity tasks it finds. It holds no durable state: stop it at any point
-and start it again (or start several), and Temporal hands out the remaining
-work. That is what the recovery drills exercise.
+Run ``uv run agent-worker`` for the complete sample. Each SDK Worker polls
+one queue and registers both task types. ``--queue`` can restrict polling to
+a subset for local experiments that share the same application data directory.
+Restart the process with that directory intact to try the recovery drills.
 """
 
 from __future__ import annotations
@@ -103,8 +97,8 @@ def build_workers(
         portfolio.prepare_portfolio_summary,
         portfolio.deliver_portfolio,
     ]
-    # agent(trade-off): every queue registers everything, so the task_queue a caller picks
-    # decides where work runs. Splitting queues across processes needs no code change.
+    # Every queue registers both task types. A caller's task queue determines
+    # which Worker receives the task, and all three share the same local store.
     return [
         Worker(client, task_queue=queue, workflows=WORKFLOWS, activities=activities, activity_executor=executor)
         for queue in queues

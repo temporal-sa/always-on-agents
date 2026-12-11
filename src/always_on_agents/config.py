@@ -38,9 +38,8 @@ PROVIDERS = ("anthropic", "bedrock", "openai")
 
 @dataclass(frozen=True)
 class Settings:
-    # Separate task queues let interactive turns, scheduled automations, and
-    # background maintenance scale independently, so a backlog of scheduled or
-    # background work never delays an interactive reply.
+    # The sample routes interactive, scheduled, and background work separately
+    # while polling all three queues from one process.
     interactive_queue: str = "agent-interactive"
     scheduled_queue: str = "agent-scheduled"
     background_queue: str = "agent-background"
