@@ -14,6 +14,8 @@ after you deploy new code, so changes here have to be backward compatible.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -374,6 +376,7 @@ class SessionState:
     queued: list[dict[str, str]] = field(default_factory=list)  # {"message_id", "text", "kind"}
     turns: int = 0
     timers: list[PendingTimer] = field(default_factory=list)
+    message_fingerprints: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -392,6 +395,10 @@ class SendMessageInput:
     # "auto": start a turn if idle, otherwise join the running turn.
     # "queue": always wait for the next turn.
     mode: str = "auto"
+
+    def fingerprint(self) -> str:
+        encoded = json.dumps([self.client_message_id, self.text, self.mode], separators=(",", ":"))
+        return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 @dataclass

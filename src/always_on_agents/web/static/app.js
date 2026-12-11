@@ -3,8 +3,6 @@
 // (Workflow queries, Activity and Schedule descriptions) and the app's store.
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,48}$/;
-// agent(constraint): the store.maybe_fail("...") names in src/, also listed in the README drills.
-const FAULT_POINTS = ["model_call", "after_model_call", "write_report", "save_finding", "deliver", "after_delivery", "publish_memory", "provision_vm", "snapshot_workspace"];
 const SUGGESTIONS = [
   "Check my portfolio now",
   "Check my portfolio every hour and send a report at 7am America/Los_Angeles",
@@ -69,7 +67,9 @@ async function api(path, { method = "GET", body } = {}) {
   }
   if (!res.ok) {
     const detail = data?.detail;
-    throw new Error(typeof detail === "string" ? detail : detail ? JSON.stringify(detail) : res.statusText);
+    const message = typeof detail === "string" ? detail : Array.isArray(detail)
+      ? detail.map((item) => item.msg).join(". ") : res.statusText;
+    throw Object.assign(new Error(message), { status: res.status });
   }
   return data;
 }
@@ -180,6 +180,7 @@ function statusBadge(status) {
 function executionDetail(execution) {
   if (execution.status === "UNKNOWN") return "The execution may not have started, or its history is no longer retained.";
   if (execution.status !== "RUNNING") return execution.status === "COMPLETED" ? "Completed; see the local ledger for delivery." : "Execution stopped. Open its history for the failure or cancellation details.";
+  if (execution.starts_at) return "Scheduled to start at " + fmtTime(execution.starts_at) + ".";
   const steps = {
     claim_vm: "Waiting for a workspace",
     restore_workspace: "Restoring files",
@@ -281,7 +282,12 @@ function route() {
   state.cleanup.splice(0).forEach((fn) => fn());
   state.refreshErrors.clear();
   const name = VIEWS[location.hash.slice(1)] ? location.hash.slice(1) : "assistant";
-  document.querySelectorAll(".nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === name));
+  document.querySelectorAll(".nav a").forEach((a) => {
+    const current = a.dataset.view === name;
+    a.classList.toggle("active", current);
+    if (current) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
   const root = $("#view");
   fill(root);
   root.scrollTop = 0;
@@ -344,8 +350,15 @@ function AssistantView(root) {
   let lastSeq = 0;
   let connState = "off";
   let status = null;
+  let sending = false;
+  let disposed = false;
   const approvals = new Map();
   const pending = new Map();
+  const accepted = new Set();
+  const recentKey = storageKey + ".recent";
+  const draftKey = (id) => storageKey + ".draft." + (id || "new");
+  const readDraft = (id) => JSON.parse(sessionStorage.getItem(draftKey(id)) || "{}");
+  const writeDraft = (id, draft) => sessionStorage.setItem(draftKey(id), JSON.stringify(draft));
 
   root.append(
     pageHead(
@@ -357,7 +370,7 @@ function AssistantView(root) {
   const typingText = el("span", {}, "Working…");
   const typing = el("div", { class: "typing", hidden: true }, el("span", { class: "dots" }, el("i"), el("i"), el("i")), typingText);
   const log = el("div", { class: "chat-log", role: "log", "aria-live": "polite" }, typing);
-  const input = el("textarea", { placeholder: "Message the assistant…  (Enter to send, Shift+Enter for a new line)", rows: 2, "aria-label": "Message" });
+  const input = el("textarea", { placeholder: "Message the assistant…  (Enter to send, Shift+Enter for a new line)", rows: 2, "aria-label": "Message", "aria-describedby": "message-limit" });
   const mode = el(
     "select",
     { "aria-label": "How to deliver this message", title: "If a turn is already running, a message can join it or wait for the next turn" },
@@ -365,28 +378,57 @@ function AssistantView(root) {
     el("option", { value: "queue" }, "Queue for the next turn"),
   );
   const sendBtn = el("button", { class: "btn primary", onclick: send }, "Send");
+  const messageHint = el("div", { class: "fine", id: "message-limit" });
   const conn = el("span", { class: "conn" });
   const suggestions = el(
     "div",
     { class: "chips" },
-    SUGGESTIONS.map((s) => el("button", { class: "chip", onclick: () => ((input.value = s), input.focus()) }, s)),
+    SUGGESTIONS.map((s) => el("button", { class: "chip", onclick: () => {
+      input.value = s;
+      saveDraft();
+      input.focus();
+    } }, s)),
   );
   const side = el("aside", { class: "stack" });
   root.append(
     el(
       "div",
       { class: "chat-wrap" },
-      el("section", { class: "chat" }, log, el("div", { class: "composer" }, suggestions, input, el("div", { class: "bar" }, conn, el("div", { class: "row" }, mode, sendBtn)))),
+      el("section", { class: "chat" }, log, el("div", { class: "composer" }, suggestions, input, messageHint,
+        el("div", { class: "bar" }, conn, el("div", { class: "row" }, mode, sendBtn)))),
       side,
     ),
   );
 
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       send();
     }
   });
+  input.addEventListener("input", saveDraft);
+  mode.addEventListener("change", saveDraft);
+
+  function saveDraft() {
+    const old = readDraft(sessionId);
+    const retryId = input.value.trim() === old.text?.trim() && mode.value === old.mode ? old.retryId : undefined;
+    writeDraft(sessionId, { text: input.value, mode: mode.value, retryId });
+  }
+
+  function loadDraft() {
+    const draft = readDraft(sessionId);
+    input.value = draft.text || "";
+    mode.value = draft.mode || "auto";
+  }
+
+  function renderComposer() {
+    const locked = sending || status?.closed === true;
+    input.disabled = mode.disabled = sendBtn.disabled = locked;
+    for (const button of suggestions.querySelectorAll("button")) button.disabled = locked;
+    const limits = state.config?.message_limits;
+    messageHint.textContent = status?.closed ? "Start a new session to send another message."
+      : limits ? limits.characters.toLocaleString() + " characters · " + limits.encoded_bytes / 1024 + " KiB encoded limit" : "";
+  }
 
   const add = (node) => {
     log.insertBefore(node, typing);
@@ -402,7 +444,7 @@ function AssistantView(root) {
         el("div", { style: "font-size:15px; color:var(--text); font-weight:600" }, "No session yet"),
         note ? el("div", {}, note) : null,
         el("div", {}, "Start one, or just send a message."),
-        el("button", { class: "btn primary", onclick: () => ensureSession() }, "Start a session"),
+        el("button", { class: "btn primary", onclick: newSession }, "Start a session"),
       ),
       typing,
     );
@@ -413,6 +455,7 @@ function AssistantView(root) {
     lastSeq = 0;
     approvals.clear();
     pending.clear();
+    accepted.clear();
   }
 
   const DISPOSITION = {
@@ -500,11 +543,13 @@ function AssistantView(root) {
         log.prepend(sys("Session started"));
         break;
       case "message_accepted": {
+        const id = event.data.message_id;
+        accepted.add(id);
         const node = userMsg(event.text, event.data.disposition);
-        const waiting = pending.get(event.data.message_id);
+        const waiting = pending.get(id);
         if (waiting) {
           waiting.replaceWith(node);
-          pending.delete(event.data.message_id);
+          pending.delete(id);
         } else add(node);
         break;
       }
@@ -540,6 +585,7 @@ function AssistantView(root) {
     const waitingForYou = status.pending_approvals.length > 0;
     typing.hidden = !status.turn_running;
     typingText.textContent = waitingForYou ? "Waiting for your approval…" : "Working…";
+    renderComposer();
     renderSide();
   }
 
@@ -567,78 +613,154 @@ function AssistantView(root) {
     setConn("connecting");
     // Each SSE event id is the session's event number. If the connection
     // drops, the browser reconnects with Last-Event-ID and resumes there.
-    source = new EventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events?since=${since}`);
-    source.onopen = () => setConn("live");
-    source.addEventListener("session", (e) => {
+    const stream = new EventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events?since=${since}`);
+    source = stream;
+    const listen = (event, fn) => stream.addEventListener(event, (e) => {
+      if (!disposed && stream === source) fn(e);
+    });
+    listen("open", () => setConn("live"));
+    listen("reset", () => {
+      resetLog();
+      add(sys("Reconnected from the beginning of the available conversation."));
+    });
+    listen("history_truncated", () => add(sys("Earlier events are outside the recent conversation window.")));
+    listen("session", (e) => {
       const event = JSON.parse(e.data);
       if (event.seq <= lastSeq) return;
       lastSeq = event.seq;
       renderEvent(event);
     });
-    source.addEventListener("unavailable", () => setConn("waiting"));
-    source.addEventListener("status", (e) => {
+    listen("unavailable", () => setConn("waiting"));
+    listen("status", (e) => {
       if (connState !== "live") setConn("live");
       status = JSON.parse(e.data);
       applyStatus();
-      if (status.closed && !status.turn_running) {
-        source.close();
+      if (status.closed && !status.turn_running && !status.queued_messages && lastSeq >= status.last_seq) {
+        stream.close();
         setConn("closed");
       }
     });
-    source.addEventListener("gone", () => {
-      source.close();
-      localStorage.removeItem(storageKey);
+    listen("gone", () => {
+      stream.close();
+      localStorage.setItem(recentKey, JSON.stringify(recentSessions().filter((id) => id !== sessionId)));
+      if (localStorage.getItem(storageKey) === sessionId) localStorage.removeItem(storageKey);
       sessionId = null;
       status = null;
+      loadDraft();
+      renderComposer();
       setConn("none");
       emptyState("The previous session no longer exists on this Temporal server.");
     });
-    source.onerror = () => {
+    listen("error", () => {
       if (connState === "off" || connState === "closed") return;
-      setConn(source.readyState === EventSource.CLOSED ? "off" : "reconnecting");
-    };
+      setConn(stream.readyState === EventSource.CLOSED ? "off" : "reconnecting");
+    });
   }
-  onCleanup(() => source?.close());
+  onCleanup(() => {
+    disposed = true;
+    source?.close();
+  });
 
-  async function ensureSession() {
-    if (sessionId) return sessionId;
+  function recentSessions() {
+    return JSON.parse(localStorage.getItem(recentKey) || "[]");
+  }
+
+  function selectSession(id) {
+    localStorage.setItem(recentKey, JSON.stringify([...new Set([id, ...recentSessions()])]));
+    localStorage.setItem(storageKey, id);
+    sessionId = id;
+    status = null;
+    if (!disposed) {
+      resetLog();
+      loadDraft();
+      renderComposer();
+      connect(0);
+    }
+  }
+
+  async function createSession() {
     const result = await api("/api/sessions", { method: "POST", body: { user } });
-    sessionId = result.session_id;
-    localStorage.setItem(storageKey, sessionId);
-    resetLog();
-    connect(0);
+    if (!sessionId) {
+      writeDraft(result.session_id, readDraft(null));
+      sessionStorage.removeItem(draftKey(null));
+    }
+    selectSession(result.session_id);
     return sessionId;
+  }
+
+  async function newSession() {
+    if (sending) return;
+    sending = true;
+    renderComposer();
+    try {
+      await createSession();
+    } catch (err) {
+      if (!disposed) toast(err.message, "bad");
+    } finally {
+      sending = false;
+      if (!disposed) renderComposer();
+    }
   }
 
   async function send() {
     const text = input.value.trim();
-    if (!text) return;
-    sendBtn.disabled = true;
-    const clientId = uid();
+    if (!text || sending || status?.closed) return;
+    const limit = state.config?.message_limits?.characters;
+    if (limit && [...text].length > limit) return toast("Shorten this message to " + limit.toLocaleString() + " characters.", "bad");
+    const deliveryMode = mode.value;
+    sending = true;
+    renderComposer();
+    let id = sessionId;
+    let clientId;
     let node = null;
     try {
-      await ensureSession();
-      node = userMsg(text, null, true);
-      pending.set(clientId, node);
-      add(node);
-      input.value = "";
-      await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      id = id || await createSession();
+      const draft = readDraft(id);
+      const retry = draft.retryId && draft.text?.trim() === text && draft.mode === deliveryMode;
+      // Keep the logical ID across an uncertain reply, including after navigation.
+      clientId = retry ? draft.retryId : uid();
+      writeDraft(id, { text, mode: deliveryMode, retryId: clientId });
+      if (!disposed && sessionId === id) {
+        if (!accepted.has(clientId)) {
+          node = userMsg(text, null, true);
+          pending.set(clientId, node);
+          add(node);
+        }
+        input.value = "";
+      }
+      const receipt = await api(`/api/sessions/${encodeURIComponent(id)}/messages`, {
         method: "POST",
-        body: { text, mode: mode.value, client_message_id: clientId },
+        body: { text, mode: deliveryMode, client_message_id: clientId },
       });
+      if (readDraft(id).retryId === clientId) writeDraft(id, { text: "", mode: deliveryMode });
+      if (!disposed && sessionId === id && receipt.disposition === "duplicate") {
+        node?.remove();
+        pending.delete(clientId);
+        toast("This message was already accepted.");
+      }
     } catch (err) {
-      node?.remove();
-      pending.delete(clientId);
-      input.value = text;
-      toast(err.message, "bad");
+      if (!disposed && sessionId === id) {
+        node?.remove();
+        pending.delete(clientId);
+        input.value = text;
+        toast(err.status != null ? err.message : "Could not confirm this send. Retry to send the same message.", "bad");
+      }
     } finally {
-      sendBtn.disabled = false;
-      input.focus();
+      sending = false;
+      if (!disposed) {
+        renderComposer();
+        input.focus();
+      }
     }
   }
 
   function renderSide() {
     const s = status;
+    const recent = [...new Set([sessionId, ...recentSessions()])].filter(Boolean);
+    const picker = el("select", { "aria-label": "Recent sessions", onchange: (event) => {
+      if (!sending) selectSession(event.target.value);
+    } }, recent.map((id) => el("option", { value: id }, id)));
+    picker.value = sessionId;
     const sessionCard = sessionId
       ? card(
           "Session",
@@ -666,6 +788,7 @@ function AssistantView(root) {
             el("dd", {}, `#${lastSeq}`),
           ),
           el("p", { class: "hint", style: "margin-top:10px" }, wfLink(`session-${sessionId}`)),
+          recent.length > 1 ? el("label", { class: "field" }, "Recent sessions", picker) : null,
           el(
             "div",
             { class: "row" },
@@ -687,14 +810,7 @@ function AssistantView(root) {
               "button",
               {
                 class: "btn small",
-                onclick: async () => {
-                  source?.close();
-                  localStorage.removeItem(storageKey);
-                  sessionId = null;
-                  status = null;
-                  resetLog();
-                  await ensureSession();
-                },
+                onclick: newSession,
               },
               "New session",
             ),
@@ -704,15 +820,19 @@ function AssistantView(root) {
                 class: "btn small danger",
                 disabled: !s || s.closed,
                 onclick: async () => {
-                  await api(`/api/sessions/${encodeURIComponent(sessionId)}/close`, { method: "POST" });
-                  toast("Close requested. Queued messages still finish.");
+                  try {
+                    await api(`/api/sessions/${encodeURIComponent(sessionId)}/close`, { method: "POST" });
+                    toast("Close requested. Queued messages still finish.");
+                  } catch (err) {
+                    toast(err.message, "bad");
+                  }
                 },
               },
               "Close",
             ),
           ),
         )
-      : card("Session", el("p", { class: "hint" }, "No session for this user yet."), el("button", { class: "btn primary", onclick: () => ensureSession() }, "Start a session"));
+      : card("Session", el("p", { class: "hint" }, "No session for this user yet."), el("button", { class: "btn primary", onclick: newSession }, "Start a session"));
 
     fill(side, 
       sessionCard,
@@ -734,8 +854,11 @@ function AssistantView(root) {
     );
   }
 
+  loadDraft();
+  renderComposer();
   renderSide();
   if (sessionId) {
+    localStorage.setItem(recentKey, JSON.stringify([...new Set([sessionId, ...recentSessions()])]));
     resetLog();
     connect(0);
   } else {
@@ -783,7 +906,7 @@ function PortfolioView(root) {
       el("p", { class: "hint" }, `Next: ${fmtTime(s.next_runs[0])}`),
     )) : el("p", { class: "empty" }, "No recurring checks yet. Ask the assistant to check every hour and set your morning report time."));
     fill(checksBody, data.checks.length ? data.checks.map((c) => el("div", { class: "outbox-item" },
-      el("div", { class: "row" }, statusBadge(c.execution.status), c.finding ? badge(c.finding.urgency === "urgent" ? "Urgent finding" : "Routine finding", c.finding.urgency === "urgent" ? "warn" : "") : null, el("span", { class: "hint" }, fmtTime(c.created_at))),
+      el("div", { class: "row" }, c.execution.starts_at ? badge("Scheduled", "warn") : statusBadge(c.execution.status), c.finding ? badge(c.finding.urgency === "urgent" ? "Urgent finding" : "Routine finding", c.finding.urgency === "urgent" ? "warn" : "") : null, el("span", { class: "hint" }, fmtTime(c.created_at))),
       el("p", { class: "hint" }, executionDetail(c.execution)),
       c.finding ? el("div", {}, el("h3", {}, c.finding.headline), el("p", {}, c.finding.summary)) : el("p", {}, c.execution.status === "RUNNING" ? "No finding has been saved yet." : "This check has no saved finding."),
       c.alert_delivery ? el("p", { class: "hint" }, "Independent alert delivery: ", statusBadge(c.alert_delivery.status), " ", executionDetail(c.alert_delivery), " ", wfLink(c.alert_delivery.workflow_id, "View delivery")) : null,
@@ -1025,6 +1148,8 @@ function MemoryView(root) {
     const idx = STEPS.indexOf(stuck ? "publishing" : current);
     fill(wfBody, 
       el("dl", { class: "kv" }, el("dt", {}, "Workflow"), el("dd", {}, el("code", {}, m.workflow_id), " ", wf ? statusBadge(wf.status) : badge("not started"))),
+      wf?.details_unavailable ? el("p", { class: "hint", role: "status" },
+        "Live consolidation details are unavailable. Saved memory is shown above.") : null,
       current
         ? el(
             "div",
@@ -1127,6 +1252,10 @@ function WorkspaceView(root) {
   const filesBody = el("div");
   const fileName = el("input", { value: "notes.md", "aria-label": "File name" });
   const fileText = el("textarea", { rows: 3, placeholder: "Write something the agent would keep between turns…", "aria-label": "File contents" });
+  const drafts = new Map();
+  let selectedId = wsId.value.trim();
+  let selectionVersion = 0;
+  let activeId = null;
 
   const leaseCard = card(
     "Workspace lease",
@@ -1144,9 +1273,9 @@ function WorkspaceView(root) {
             if (!SAFE_ID.test(id)) return toast("Workspace ids are letters, digits, '-' or '_'.", "bad");
             localStorage.setItem(wsKey, id);
             try {
-              await api(`/api/workspaces/${id}/open`, { method: "POST", body: { idle_seconds: Number(idle.value) } });
-              toast(`Opened ${id}`);
-              refreshLease();
+              const result = await api(`/api/workspaces/${id}/open`, { method: "POST", body: { idle_seconds: Number(idle.value) } });
+              toast(result.opened ? `Opening ${id}` : `${id} is already open with its original idle timeout.`);
+              await refreshLease();
             } catch (err) {
               toast(err.message, "bad");
             }
@@ -1170,10 +1299,12 @@ function WorkspaceView(root) {
           {
             class: "btn small primary",
             onclick: async () => {
+              const id = activeId;
+              if (!id || id !== wsId.value.trim()) return;
               try {
-                await api(`/api/workspaces/${wsId.value.trim()}/files`, { method: "POST", body: { name: fileName.value.trim(), text: fileText.value } });
+                await api(`/api/workspaces/${id}/files`, { method: "POST", body: { name: fileName.value.trim(), text: fileText.value } });
                 toast(`Saved ${fileName.value} (idle timer reset)`);
-                refreshLease();
+                await refreshLease();
               } catch (err) {
                 toast(err.message, "bad");
               }
@@ -1186,8 +1317,14 @@ function WorkspaceView(root) {
           {
             class: "btn small",
             onclick: async () => {
-              await api(`/api/workspaces/${wsId.value.trim()}/finish`, { method: "POST" });
-              toast("Saving and releasing now");
+              const id = activeId;
+              if (!id || id !== wsId.value.trim()) return;
+              try {
+                await api(`/api/workspaces/${id}/finish`, { method: "POST" });
+                toast("Saving and releasing now");
+              } catch (err) {
+                toast(err.message, "bad");
+              }
             },
           },
           "Save and release now",
@@ -1197,13 +1334,30 @@ function WorkspaceView(root) {
     filesBody,
   );
   const editor = $(".lease-editor", leaseCard);
+  wsId.addEventListener("input", () => {
+    const id = wsId.value.trim();
+    if (id === selectedId) return;
+    drafts.set(selectedId, { name: fileName.value, text: fileText.value });
+    selectedId = id;
+    selectionVersion++;
+    activeId = null;
+    editor.hidden = true;
+    const draft = drafts.get(id);
+    fileName.value = draft?.name || "notes.md";
+    fileText.value = draft?.text || "";
+    fill(leaseBody, el("p", { class: "hint" }, SAFE_ID.test(id) ? "Checking workspace…" : "Enter a valid workspace ID."));
+    fill(filesBody);
+  });
 
   const STAGES = ["claiming", "restoring", "active", "saving", "releasing", "released"];
   async function refreshLease() {
     const id = wsId.value.trim();
     if (!SAFE_ID.test(id)) return;
+    const version = selectionVersion;
     const w = await api(`/api/workspaces/${id}`);
-    const active = w.exists && w.stage === "active";
+    if (id !== wsId.value.trim() || version !== selectionVersion) return;
+    const active = w.exists && w.status === "RUNNING" && w.stage === "active";
+    activeId = active ? id : null;
     editor.hidden = !active;
     if (!w.exists) {
       fill(leaseBody, el("p", { class: "hint", style: "margin-top:12px" }, "Not opened yet.", w.latest_snapshot ? ` Last saved snapshot: ${w.latest_snapshot}.` : ""));
@@ -1224,13 +1378,16 @@ function WorkspaceView(root) {
         el("dt", {}, "Workflow"),
         el("dd", {}, wfLink(w.workflow_id)),
       ),
-      active ? null : el("p", { class: "hint", style: "margin-top:10px" }, w.stage === "released" ? "Saved and released. Open it again to restore the files on a fresh VM." : "Working…"),
+      active ? null : el("p", { class: "hint", style: "margin-top:10px" }, w.stage === "released"
+        ? "Saved and released. Open it again to restore the files on a fresh VM."
+        : w.status === "RUNNING" ? "Working…" : "Lease " + w.stage.replaceAll("_", " ") + ". Open it again to restore the latest saved files."),
     );
     fill(
       filesBody,
       active
         ? w.files.length
-          ? w.files.map((f) => el("div", { class: "file" }, el("code", {}, f.name), el("pre", {}, f.text)))
+          ? w.files.map((f) => el("div", { class: "file" }, el("code", {}, f.name), el("pre", {}, f.text),
+            f.truncated ? el("p", { class: "fine" }, "Preview of the first 4,000 characters. The full file is retained in the workspace.") : null))
           : el("div", { class: "empty" }, "No files yet. Write one, let the workspace go idle, then open it again: the file comes back from the snapshot.")
         : null,
     );
@@ -1252,8 +1409,9 @@ function OperationsView(root) {
     ),
   );
 
-  const point = el("select", { "aria-label": "Fault point" }, FAULT_POINTS.map((p) => el("option", { value: p }, p)));
-  const count = el("input", { type: "number", min: 1, value: 2, "aria-label": "Count" });
+  const faultPoints = state.config?.fault_points || [];
+  const point = el("select", { "aria-label": "Fault point" }, faultPoints.map((p) => el("option", { value: p }, p)));
+  const count = el("input", { type: "number", min: 1, max: 1000, value: 2, "aria-label": "Count" });
   const mode = el("select", { "aria-label": "Mode" }, el("option", { value: "error" }, "fail with an error (retryable)"), el("option", { value: "crash" }, "crash the worker process"));
   const faultsBody = el("div");
   const faultCard = card(
@@ -1269,10 +1427,20 @@ function OperationsView(root) {
         "button",
         {
           class: "btn primary",
+          disabled: !faultPoints.length,
           onclick: async () => {
+            const amount = Number(count.value);
+            if (!Number.isInteger(amount) || amount < 1 || amount > 1000) {
+              toast("Fault count must be a whole number from 1 to 1,000.", "bad");
+              return;
+            }
             if (mode.value === "crash" && !confirm("This will kill the worker process the next time that point runs. Continue?")) return;
-            await api("/api/faults", { method: "POST", body: { point: point.value, count: Number(count.value), mode: mode.value } });
-            refreshFaults();
+            try {
+              await api("/api/faults", { method: "POST", body: { point: point.value, count: amount, mode: mode.value } });
+              await refreshFaults();
+            } catch (err) {
+              toast(err.message, "bad");
+            }
           },
         },
         "Add",
@@ -1294,8 +1462,12 @@ function OperationsView(root) {
               {
                 class: "btn small",
                 onclick: async () => {
-                  await api("/api/faults", { method: "DELETE" });
-                  refreshFaults();
+                  try {
+                    await api("/api/faults", { method: "DELETE" });
+                    await refreshFaults();
+                  } catch (err) {
+                    toast(err.message, "bad");
+                  }
                 },
               },
               "Clear all",
@@ -1386,7 +1558,7 @@ function OperationsView(root) {
               ),
             ),
           )
-        : el("div", { class: "empty" }, "No operations yet."),
+        : el("div", { class: "empty" }, q && ops.length ? "No operations match this filter." : "No operations yet."),
     );
   }
   filter.addEventListener("input", renderOps);

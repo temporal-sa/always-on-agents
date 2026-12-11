@@ -66,6 +66,7 @@ class MemoryConsolidationWorkflow:
         self._first_pending_at: datetime | None = None
         self._flush = request.flush_now
         self._operator_retry = False
+        self._waiting_batch_id: str | None = None
         self._batches = request.batches_done
         self._published: list[int] = []
         self._status = "starting"
@@ -84,9 +85,10 @@ class MemoryConsolidationWorkflow:
         self._flush = True
 
     @workflow.signal
-    def retry_publication(self) -> None:
+    def retry_publication(self, batch_id: str | None = None) -> None:
         """Sent by an operator after fixing whatever made publication fail."""
-        self._operator_retry = True
+        if batch_id is None or batch_id == self._waiting_batch_id:
+            self._operator_retry = True
 
     @workflow.query
     def status(self) -> dict[str, Any]:
@@ -96,6 +98,7 @@ class MemoryConsolidationWorkflow:
             "first_pending_at": self._first_pending_at.isoformat() if self._first_pending_at else None,
             "batches": self._batches,
             "published_revisions": self._published,
+            "waiting_batch_id": self._waiting_batch_id,
         }
 
     # -- main loop -----------------------------------------------------------
@@ -215,6 +218,7 @@ class MemoryConsolidationWorkflow:
                 # Retries are exhausted. Keep the saved proposal, ask a human,
                 # and wait. Nothing is lost while we wait, even across restarts.
                 self._status = "waiting_for_operator"
+                self._waiting_batch_id = prepared.batch_id
                 # agent(invariant): reset before the alert is sent, so a retry signal that
                 # arrives while it is being sent is not lost.
                 self._operator_retry = False
@@ -229,3 +233,4 @@ class MemoryConsolidationWorkflow:
                     summary="ask an operator for help",
                 )
                 await workflow.wait_condition(lambda: self._operator_retry)
+                self._waiting_batch_id = None

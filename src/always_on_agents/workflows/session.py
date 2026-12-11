@@ -112,6 +112,7 @@ class SessionWorkflow:
         self._events = state.events
         self._next_seq = state.next_seq
         self._seen: dict[str, None] = dict.fromkeys(state.seen_client_message_ids)
+        self._message_fingerprints = dict(state.message_fingerprints)
         self._queue: list[dict[str, str]] = list(state.queued)
         self._turns = state.turns
         self._turns_this_run = 0
@@ -132,8 +133,8 @@ class SessionWorkflow:
 
     @workflow.update
     def send_message(self, message: SendMessageInput) -> MessageAccepted:
-        # agent(invariant): client_message_id deduplicates at two layers. It is the Update
-        # id (app.send_session_message) within a run, and _seen across Continue-As-New.
+        # Exact requests share an Update ID. The logical message ID also deduplicates
+        # across runs and lets the validator reject conflicting reuse.
         if message.client_message_id in self._seen:
             return MessageAccepted(message.client_message_id, "duplicate")
         self._bounded = workflow.patched("session-payload-budgets-v1")
@@ -146,6 +147,7 @@ class SessionWorkflow:
             ):
                 self._recording_tail = None
         self._seen[message.client_message_id] = None
+        self._message_fingerprints[message.client_message_id] = message.fingerprint()
         record_on_accept = workflow.patched("session-record-every-accepted-message")
         if self._turn_running and message.mode == "auto":
             self._joined.append({"type": "text", "text": message.text, "recorded": record_on_accept})
@@ -188,6 +190,9 @@ class SessionWorkflow:
         if not message.client_message_id:
             raise ApplicationError("Client message ID is empty.")
         if message.client_message_id in self._seen:
+            fingerprint = self._message_fingerprints.get(message.client_message_id)
+            if fingerprint is not None and fingerprint != message.fingerprint():
+                raise ApplicationError("This message ID was already used for different text or delivery mode.")
             return
         if len(self._queue) + len(self._joined) + len(self._timers) >= MAX_PENDING_ITEMS:
             raise ApplicationError("The session has too much pending work. Wait before sending another message.")
@@ -557,14 +562,18 @@ class SessionWorkflow:
         return events
 
     def _snapshot(self) -> SessionState:
+        seen = list(self._seen)[-SEEN_IDS_CARRIED_ACROSS_RUNS:]
         state = SessionState(
             messages=self._messages,
             events=self._recent_events() if self._bounded else self._events[-EVENTS_CARRIED_ACROSS_RUNS:],
             next_seq=self._next_seq,
-            seen_client_message_ids=list(self._seen)[-SEEN_IDS_CARRIED_ACROSS_RUNS:],
+            seen_client_message_ids=seen,
             queued=self._queue,
             turns=self._turns,
             timers=list(self._timers.values()),
+            message_fingerprints={
+                key: self._message_fingerprints[key] for key in seen if key in self._message_fingerprints
+            },
         )
         if self._bounded:
             require_payload_budget(state, SESSION_STATE_BYTES, "Session continuation state")

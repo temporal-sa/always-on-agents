@@ -70,19 +70,29 @@ def calculate(snapshot: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("each holding needs a unique symbol of at most 24 characters")
         symbols.add(symbol)
         values = [p.get(k) for k in ("quantity", "previous_price", "price")]
-        if any(
-            isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0 for v in values
-        ):
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0 for v in values):
             raise ValueError("quantity, previous_price, and price must be finite positive numbers")
-        quantity, previous, price = values
+        try:
+            quantity, previous, price = map(float, values)
+        except OverflowError as err:
+            raise ValueError("quantity, previous_price, and price must be finite positive numbers") from err
+        if not all(map(math.isfinite, (quantity, previous, price))):
+            raise ValueError("quantity, previous_price, and price must be finite positive numbers")
+        value = quantity * price
+        move_percent = (price / previous - 1) * 100
+        if not math.isfinite(value) or not math.isfinite(move_percent):
+            raise ValueError("position value and price change must be finite")
         results.append(
             {
                 "symbol": symbol,
-                "value": round(quantity * price, 2),
-                "move_percent": round((price / previous - 1) * 100, 2),
+                "value": round(value, 2),
+                "move_percent": round(move_percent, 2),
             }
         )
-    return {"total_value": round(sum(p["value"] for p in results), 2), "positions": results}
+    total_value = sum(p["value"] for p in results)
+    if not math.isfinite(total_value):
+        raise ValueError("total portfolio value must be finite")
+    return {"total_value": round(total_value, 2), "positions": results}
 
 
 def snapshot_key(snapshot: dict[str, Any]) -> str:

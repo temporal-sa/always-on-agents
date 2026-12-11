@@ -378,7 +378,7 @@ class WorkspaceLeaseWorkflow:
 
     @workflow.query
     def info(self) -> dict[str, Any]:
-        return {"stage": self._stage, "vm_id": self._vm_id}
+        return {"stage": self._stage, "vm_id": self._vm_id, "owner_run_id": self._owner_run_id}
 
     @workflow.run
     async def run(self, request: LeaseInput) -> LeaseOutcome:

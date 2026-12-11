@@ -28,6 +28,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+# Fault points used by the provider adapters and the recovery drills.
+FAULT_POINTS = (
+    "model_call",
+    "after_model_call",
+    "write_report",
+    "save_finding",
+    "deliver",
+    "after_delivery",
+    "publish_memory",
+    "provision_vm",
+    "snapshot_workspace",
+)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ops (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -188,6 +201,10 @@ class AppStore:
         the worker process on the spot, which is how drills simulate a host
         dying at an exact point.
         """
+        if name not in FAULT_POINTS:
+            raise ValueError(f"unknown fault point {name!r}. Choose one of {', '.join(FAULT_POINTS)}.")
+        if count < 1:
+            raise ValueError("fault count must be at least one")
         if mode not in ("error", "crash"):
             raise ValueError("mode must be 'error' or 'crash'")
         with self._tx() as conn:
@@ -204,8 +221,7 @@ class AppStore:
         with self._conn() as conn:
             return [dict(r) for r in conn.execute("SELECT * FROM faults WHERE remaining > 0")]
 
-    # agent(constraint): the point names are listed in FAULT_POINTS (web/static/app.js) and the
-    # README drills. Add or rename them in all three places.
+    # agent(constraint): new points must be listed in FAULT_POINTS to be configurable.
     def maybe_fail(self, point: str) -> None:
         with self._tx() as conn:
             row = conn.execute(
@@ -693,6 +709,21 @@ class AppStore:
         fenced = conn.execute("SELECT 1 FROM workspace_leases WHERE vm_id = ?", (vm_id,)).fetchone()
         if (owner_run_id and (current is None or current[0] != owner_run_id)) or (not owner_run_id and fenced):
             raise StaleWorkspaceLeaseError(f"workspace operation no longer owns {vm_id}")
+
+    def workspace_file_previews(self, vm_id: str, owner_run_id: str, limit: int = 4000) -> list[dict[str, Any]]:
+        """Check the owner and read files while the provider lock prevents recycling."""
+        with self._tx() as conn:
+            self._require_workspace_lease(conn, vm_id, owner_run_id)
+            files = []
+            for path in sorted(self.vm_dir(vm_id).glob("*")):
+                if path.is_file() and not path.is_symlink():
+                    with path.open(encoding="utf-8", errors="replace") as file:
+                        text = file.read(limit + 1)
+                    preview: dict[str, Any] = {"name": path.name, "text": text[:limit]}
+                    if len(text) > limit:
+                        preview["truncated"] = True
+                    files.append(preview)
+            return files
 
     def write_workspace_file(self, vm_id: str, name: str, text: str, operation_id: str, owner_run_id: str = "") -> str:
         """Write once per accepted lease Update, even after an unrecorded completion."""
