@@ -115,6 +115,15 @@ class AgentActivities:
             return await self._tools().execute(call)
 
     @activity.defn
+    def prepare_report_share(self, user_id: str) -> dict[str, str] | None:
+        """Record the exact report before asking permission to share it.
+
+        The Activity result fixes the content in session history, so editing
+        the report or preparing another one cannot change a pending approval.
+        """
+        return self._store.latest_report(user_id)
+
+    @activity.defn
     def deliver_message(self, request: DeliveryRequest) -> bool:
         """Deliver once per message_id. Returns False if it was already delivered."""
         return self._deliver(request)

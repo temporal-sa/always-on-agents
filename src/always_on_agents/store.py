@@ -71,6 +71,9 @@ CREATE TABLE IF NOT EXISTS snapshots (
     snapshot_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, vm_id TEXT NOT NULL,
     files INTEGER NOT NULL, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workspace_writes (
+    operation_id TEXT PRIMARY KEY, vm_id TEXT NOT NULL, name TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS portfolio_sources (
     user_id TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL
 );
@@ -87,6 +90,10 @@ CREATE TABLE IF NOT EXISTS portfolio_summaries (
 
 class InjectedFault(RuntimeError):
     """Raised by ``maybe_fail`` to simulate a dependency outage."""
+
+
+class DeliveryRejectedError(ValueError):
+    """An approval expired before a new send, or its key names a different message."""
 
 
 # agent(constraint): workflows/memory.py names this class as a string in its retry policy.
@@ -231,6 +238,15 @@ class AppStore:
             return 0, []
         return row["revision"], [MemoryNote(**n) for n in json.loads(row["notes_json"])]
 
+    def unprocessed_count_for_batch(self, batch_id: str) -> int:
+        """Remaining source interactions for the user whose batch just published."""
+        with self._conn() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM interactions AS i JOIN memory_batches AS b ON i.user_id = b.user_id"
+                " WHERE b.batch_id = ? AND i.batch_id IS NULL",
+                (batch_id,),
+            ).fetchone()[0]
+
     def create_or_load_batch(self, batch_id: str, user_id: str, max_interactions: int) -> dict[str, Any]:
         """Create a batch record under a stable ID, or reload it on retry.
 
@@ -245,7 +261,7 @@ class AppStore:
                     r[0]
                     for r in conn.execute(
                         "SELECT interaction_id FROM interactions WHERE user_id = ? AND batch_id IS NULL"
-                        " ORDER BY created_at, interaction_id LIMIT ?",
+                        " ORDER BY rowid LIMIT ?",
                         (user_id, max_interactions),
                     )
                 ]
@@ -261,7 +277,8 @@ class AppStore:
                 row = conn.execute("SELECT * FROM memory_batches WHERE batch_id = ?", (batch_id,)).fetchone()
         batch = dict(row)
         batch["interaction_ids"] = json.loads(batch.pop("interaction_ids_json"))
-        batch["proposal"] = json.loads(batch["proposal_json"]) if batch.pop("proposal_json") else None
+        proposal = batch.pop("proposal_json")
+        batch["proposal"] = json.loads(proposal) if proposal else None
         return batch
 
     def interactions(self, ids: list[str]) -> list[dict[str, Any]]:
@@ -271,7 +288,7 @@ class AppStore:
         with self._conn() as conn:
             rows = conn.execute(
                 f"SELECT interaction_id, text, created_at FROM interactions WHERE interaction_id IN ({marks})"
-                " ORDER BY created_at, interaction_id",
+                " ORDER BY rowid",
                 ids,
             )
             return [dict(r) for r in rows]
@@ -366,9 +383,24 @@ class AppStore:
             )
             return [dict(r) for r in rows]
 
-    def deliver(self, message_id: str, user_id: str, channel: str, body: str) -> bool:
-        """Insert into the outbox once per message_id. Returns False for a repeat."""
+    def deliver(self, message_id: str, user_id: str, channel: str, body: str, *, expires_at: str | None = None) -> bool:
+        """Record a message once; reconcile a committed send before checking expiry.
+
+        An approved send may commit just before its Activity loses the result.
+        A later retry reports that same effect even after the grant expires,
+        but cannot create a new one. The lock covers both checks and the write.
+        """
         with self._tx() as conn:
+            if expires_at is not None:
+                prior = conn.execute(
+                    "SELECT user_id, channel, body FROM outbox WHERE message_id = ?", (message_id,)
+                ).fetchone()
+                if prior is not None:
+                    if (prior["user_id"], prior["channel"], prior["body"]) != (user_id, channel, body):
+                        raise DeliveryRejectedError("the delivery key already names a different message")
+                    return False
+                if datetime.now(UTC) > datetime.fromisoformat(expires_at):
+                    raise DeliveryRejectedError("the approval expired before the action ran")
             cur = conn.execute(
                 "INSERT OR IGNORE INTO outbox (message_id, user_id, channel, body, created_at) VALUES (?, ?, ?, ?, ?)",
                 (message_id, user_id, channel, body, now_iso()),
@@ -567,6 +599,22 @@ class AppStore:
     def wipe_vm(self, vm_id: str) -> None:
         shutil.rmtree(self.vm_dir(vm_id), ignore_errors=True)
         self.vm_dir(vm_id).mkdir(parents=True, exist_ok=True)
+
+    def write_workspace_file(self, vm_id: str, name: str, text: str, operation_id: str) -> str:
+        """Write once per accepted lease Update, even after an unrecorded completion."""
+        root = self.vm_dir(vm_id).resolve()
+        path = (root / name).resolve()
+        if not name or path.parent != root or name in (".", ".."):
+            raise ValueError("file name must stay inside the workspace")
+        with self._tx() as conn:
+            done = conn.execute("SELECT 1 FROM workspace_writes WHERE operation_id = ?", (operation_id,)).fetchone()
+            if done is None:
+                path.write_text(text)
+                conn.execute(
+                    "INSERT INTO workspace_writes (operation_id, vm_id, name) VALUES (?, ?, ?)",
+                    (operation_id, vm_id, name),
+                )
+        return str(path)
 
     # -- snapshot storage ---------------------------------------------------
 

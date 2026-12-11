@@ -86,7 +86,8 @@ class MemoryActivities:
         self._store.log_op("memory:publish_attempt", batch_id, activity.info().attempt)
         self._store.maybe_fail("publish_memory")  # e.g. the memory database is unavailable
         revision, covered, already = self._store.publish_batch(batch_id)
-        return PublishResult(batch_id, revision, covered, already)
+        remaining = self._store.unprocessed_count_for_batch(batch_id)
+        return PublishResult(batch_id, revision, covered, already, remaining)
 
     @activity.defn
     def notify_operator(self, alert: OperatorAlert) -> None:

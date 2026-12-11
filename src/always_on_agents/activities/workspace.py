@@ -78,6 +78,12 @@ class WorkspaceActivities:
     # -- used by a workspace lease -----------------------------------------
 
     @activity.defn
+    def write_workspace_file(self, vm_id: str, name: str, text: str, operation_id: str) -> str:
+        path = self._store.write_workspace_file(vm_id, name, text, operation_id)
+        self._store.log_op("workspace:write", operation_id, activity.info().attempt, name)
+        return path
+
+    @activity.defn
     async def claim_vm(self, request: ClaimRequest) -> str:
         """Claim a ready VM from the pool (waits in the pool's queue if none is ready)."""
         # agent(constraint): Workflows can't send Updates to other Workflows, so the lease

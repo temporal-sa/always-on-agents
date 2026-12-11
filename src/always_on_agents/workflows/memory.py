@@ -107,6 +107,10 @@ class MemoryConsolidationWorkflow:
 
         while self._pending > 0 or self._flush:
             await self._wait_until_batch_ready(request)
+            keep_late_signals = workflow.patched("keep-signals-during-memory-batch")
+            pending_at_start = self._pending
+            if keep_late_signals:
+                self._flush = False  # Consume the request that triggered this batch.
 
             info = workflow.info()
             # Stable per batch: a retried preparation reloads the same record.
@@ -122,8 +126,10 @@ class MemoryConsolidationWorkflow:
                 retry_policy=MODEL_RETRY,
                 summary="prepare memory batch",
             )
-            self._flush = False
+            if not keep_late_signals:
+                self._flush = False  # Match histories that consumed the request after preparation.
             covered = len(prepared.interaction_ids)
+            remaining = 0
             if covered:
                 result = await self._publish(prepared, request)
                 if result is None:
@@ -132,9 +138,16 @@ class MemoryConsolidationWorkflow:
                     self._flush = True
                     continue
                 self._published.append(result.revision)
+                remaining = result.remaining_interactions
+                if remaining:
+                    self._flush = True  # Drain stored backlog even if its signals were missed.
+            if keep_late_signals and self._pending > pending_at_start:
+                # A signal may arrive after preparation pinned its inputs or after publication
+                # counted the backlog. Recheck the store before closing, even after an empty batch.
+                self._flush = True
             # agent(invariant): _pending is only a hint counted from signals. The database's
             # unprocessed interactions are the truth, so an empty batch resets it to zero.
-            self._pending = max(0, self._pending - covered) if covered else 0
+            self._pending = max(0, self._pending - covered, remaining) if covered else 0
             self._first_pending_at = workflow.now() if self._pending else None
 
             if workflow.info().is_continue_as_new_suggested():

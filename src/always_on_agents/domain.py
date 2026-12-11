@@ -167,6 +167,7 @@ class PublishResult:
     revision: int
     covered_interactions: int
     already_published: bool
+    remaining_interactions: int = 0
 
 
 @dataclass

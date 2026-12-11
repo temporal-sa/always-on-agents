@@ -20,6 +20,7 @@ const state = {
   user: localStorage.getItem("aoa.user") || "alice",
   config: null,
   cleanup: [],
+  refreshErrors: new Map(),
 };
 
 // ---------------------------------------------------------------------------
@@ -81,12 +82,34 @@ function toast(message, kind = "") {
 
 function every(ms, fn) {
   let stopped = false;
+  let busy = false;
+  const key = Symbol("refresh");
+  function showErrors() {
+    const root = $("#view");
+    let warning = $(".refresh-warning", root);
+    if (!state.refreshErrors.size) {
+      warning?.remove();
+      return;
+    }
+    if (!warning) {
+      warning = el("div", { class: "refresh-warning", role: "status", "aria-live": "polite" });
+      root.prepend(warning);
+    }
+    warning.textContent = `Some data could not refresh. Displayed values may be out of date. ${[...new Set(state.refreshErrors.values())].join(" ")}`;
+  }
   const tick = async () => {
-    if (stopped) return;
+    if (stopped || busy) return;
+    busy = true;
     try {
       await fn();
+      if (!stopped && state.refreshErrors.delete(key)) showErrors();
     } catch (err) {
-      console.warn(err);
+      if (!stopped) {
+        state.refreshErrors.set(key, err.message || "The server is unavailable.");
+        showErrors();
+      }
+    } finally {
+      busy = false;
     }
   };
   tick();
@@ -94,6 +117,7 @@ function every(ms, fn) {
   state.cleanup.push(() => {
     stopped = true;
     clearInterval(id);
+    state.refreshErrors.delete(key);
   });
 }
 
@@ -147,9 +171,27 @@ function statusBadge(status) {
     CANCELED: ["Canceled", "warn"],
     TIMED_OUT: ["Timed out", "bad"],
     CONTINUED_AS_NEW: ["Continued", "accent"],
+    UNKNOWN: ["Status unavailable", "warn"],
   };
   const [text, kind, pulse] = map[status] || [status || "–", ""];
   return badge(text, kind, { pulse });
+}
+
+function executionDetail(execution) {
+  if (execution.status === "UNKNOWN") return "The execution may not have started, or its history is no longer retained.";
+  if (execution.status !== "RUNNING") return execution.status === "COMPLETED" ? "Completed; see the local ledger for delivery." : "Execution stopped. Open its history for the failure or cancellation details.";
+  const steps = {
+    claim_vm: "Waiting for a workspace",
+    restore_workspace: "Restoring files",
+    prepare_portfolio_check: "Preparing inputs",
+    assess_portfolio: "Analyzing portfolio",
+    save_portfolio_finding: "Saving finding",
+    snapshot_workspace: "Saving files before releasing compute",
+    deliver_portfolio: "Writing to the local delivery provider",
+  };
+  return execution.pending.length
+    ? execution.pending.map((p) => `${steps[p.activity] || p.activity.replace(/_/g, " ")}${p.attempt > 1 ? ` · retry attempt ${p.attempt}` : ""}`).join("; ")
+    : "Running or waiting for a worker.";
 }
 
 function card(title, ...children) {
@@ -237,6 +279,7 @@ const VIEWS = {
 
 function route() {
   state.cleanup.splice(0).forEach((fn) => fn());
+  state.refreshErrors.clear();
   const name = VIEWS[location.hash.slice(1)] ? location.hash.slice(1) : "assistant";
   document.querySelectorAll(".nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === name));
   const root = $("#view");
@@ -307,7 +350,7 @@ function AssistantView(root) {
   root.append(
     pageHead(
       "Assistant",
-      "Chat with the agent. The session is one Temporal Workflow: messages are accepted right away, actions that reach other people wait for your approval, and closing this page stops nothing.",
+      "Chat with the agent. Messages are accepted right away; sharing a report waits for your approval. This local sample records deliveries in its outbox and sends no email. Closing this page stops no background work.",
     ),
   );
 
@@ -390,7 +433,8 @@ function AssistantView(root) {
 
   function approvalCard(event) {
     const d = event.data;
-    const params = Object.entries(d.input || {});
+    const report = d.tool === "share_report" ? d.input?.report : null;
+    const params = Object.entries(d.input || {}).filter(([key]) => key !== "report" || !report);
     const statusEl = badge("Waiting for you", "warn", { pulse: true });
     const timer = el("span", { class: "fine" });
     const error = el("span", { class: "fine", style: "color:var(--bad)" });
@@ -400,10 +444,14 @@ function AssistantView(root) {
       "div",
       { class: "approval" },
       el("div", { class: "approval-head" }, el("span", { class: "approval-title" }, `Approve ${humanTool(d.tool)}?`), statusEl),
-      el("div", { class: "fine" }, "The agent wants to run this action. Approving covers exactly these parameters, and the action re-checks it when it runs."),
+      el("div", { class: "fine" }, "Review the recipient, note, and report below. Approval covers this exact content. This sample records the share locally; no email is sent."),
       params.length
         ? el("dl", { class: "kv params" }, params.map(([k, v]) => [el("dt", {}, k), el("dd", {}, typeof v === "string" ? v : JSON.stringify(v))]))
         : null,
+      report ? el("div", { class: "approval-report" },
+        el("strong", {}, report.title),
+        el("div", { class: "md", html: markdown(report.body) }),
+      ) : null,
       el("div", { class: "actions" }, approveBtn, denyBtn, timer, error),
       el("div", { class: "fine mono" }, `approval ${d.approval_id} · digest ${d.digest}`),
     );
@@ -719,8 +767,8 @@ function PortfolioView(root) {
   const deliveryBody = el("div");
   root.append(el("div", { class: "stack" },
     el("div", { class: "grid two" }, card("Source data", sourceBody), card("Checks and morning report", scheduleBody)),
-    card("Saved findings", el("p", { class: "hint" }, "A saved finding does not mean a message was delivered. Actual deliveries appear below."), checksBody),
-    card("Delivered to you", deliveryBody),
+    card("Checks and saved findings", el("p", { class: "hint" }, "A saved finding and a completed check are separate: saving files can still be running. Deliveries below are entries in this sample's local provider."), checksBody),
+    card("Local delivery ledger", deliveryBody),
   ));
   every(2500, async () => {
     const [data, outbox] = await Promise.all([api(`/api/users/${user}/portfolio`), api(`/api/users/${user}/outbox`)]);
@@ -735,14 +783,16 @@ function PortfolioView(root) {
       el("p", { class: "hint" }, `Next: ${fmtTime(s.next_runs[0])}`),
     )) : el("p", { class: "empty" }, "No recurring checks yet. Ask the assistant to check every hour and set your morning report time."));
     fill(checksBody, data.checks.length ? data.checks.map((c) => el("div", { class: "outbox-item" },
-      el("div", { class: "row" }, badge(c.finding ? (c.finding.urgency === "urgent" ? "Urgent finding" : "Routine finding") : "In progress", c.finding?.urgency === "urgent" ? "warn" : ""), el("span", { class: "hint" }, fmtTime(c.created_at))),
-      c.finding ? el("div", {}, el("h3", {}, c.finding.headline), el("p", {}, c.finding.summary)) : el("p", {}, "Preparing or analyzing the snapshot."),
+      el("div", { class: "row" }, statusBadge(c.execution.status), c.finding ? badge(c.finding.urgency === "urgent" ? "Urgent finding" : "Routine finding", c.finding.urgency === "urgent" ? "warn" : "") : null, el("span", { class: "hint" }, fmtTime(c.created_at))),
+      el("p", { class: "hint" }, executionDetail(c.execution)),
+      c.finding ? el("div", {}, el("h3", {}, c.finding.headline), el("p", {}, c.finding.summary)) : el("p", {}, c.execution.status === "RUNNING" ? "No finding has been saved yet." : "This check has no saved finding."),
+      c.alert_delivery ? el("p", { class: "hint" }, "Independent alert delivery: ", statusBadge(c.alert_delivery.status), " ", executionDetail(c.alert_delivery), " ", wfLink(c.alert_delivery.workflow_id, "View delivery")) : null,
       wfLink(c.check_id, "View check"),
     )) : el("p", { class: "empty" }, "No checks yet. Try “Check my portfolio now” in the assistant."));
     const deliveries = outbox.filter((m) => m.message_id.startsWith("portfolio-"));
     fill(deliveryBody, deliveries.length ? deliveries.map((m) => el("div", { class: "outbox-item" },
       el("p", { class: "hint" }, fmtTime(m.created_at)), el("div", { html: markdown(m.body) }),
-    )) : el("p", { class: "empty" }, "Nothing delivered yet. Routine findings wait for a report."));
+    )) : el("p", { class: "empty" }, "No local deliveries yet. Routine findings wait for a report."));
   });
 }
 
@@ -755,7 +805,7 @@ function BriefingsView(root) {
   root.append(
     pageHead(
       "Briefings",
-      "What the assistant has scheduled and delivered. To get a briefing, ask the assistant, for example \"Prepare my briefing in 2 minutes\". Every delivery appears in the outbox exactly once.",
+      "What the assistant has scheduled and saved to the local outbox. To get a briefing, ask the assistant, for example \"Prepare my briefing in 2 minutes\". No external email provider is connected.",
     ),
   );
 
@@ -902,7 +952,7 @@ function BriefingsView(root) {
 
   // -- outbox
   const outboxBody = el("div");
-  const outboxCard = card("Outbox", el("p", { class: "hint" }, "Every message that left the system. Each has an idempotency key, so a retried delivery never sends twice."), outboxBody);
+  const outboxCard = card("Local outbox", el("p", { class: "hint" }, "Messages recorded by the sample's local delivery provider; no email is sent. Stable message IDs prevent duplicate rows here. A real destination must also honor those IDs."), outboxBody);
   async function refreshOutbox() {
     const items = await api(`/api/users/${user}/outbox`);
     if (!items.length) return fill(outboxBody, el("div", { class: "empty" }, "Nothing delivered yet."));
@@ -969,12 +1019,13 @@ function MemoryView(root) {
 
     const wf = m.workflow;
     const st = wf?.state;
-    const current = wf?.status === "RUNNING" ? st?.status : wf ? "idle" : null;
+    const published = (wf?.published_revisions || []).length > 0;
+    const current = wf?.status === "RUNNING" ? st?.status : published ? "idle" : null;
     const stuck = current === "waiting_for_operator";
     const idx = STEPS.indexOf(stuck ? "publishing" : current);
     fill(wfBody, 
       el("dl", { class: "kv" }, el("dt", {}, "Workflow"), el("dd", {}, el("code", {}, m.workflow_id), " ", wf ? statusBadge(wf.status) : badge("not started"))),
-      wf
+      current
         ? el(
             "div",
             { class: "steps" },
@@ -985,6 +1036,11 @@ function MemoryView(root) {
         : null,
       st
         ? el("p", { class: "hint", style: "margin-top:8px" }, `${st.pending} pending · ${st.batches} batch${st.batches === 1 ? "" : "es"} · published revisions: ${st.published_revisions.join(", ") || "none yet"}`)
+        : null,
+      wf && wf.status !== "RUNNING"
+        ? el("p", { class: "hint" }, wf.status === "COMPLETED"
+            ? published ? `This run published revision${wf.published_revisions.length === 1 ? "" : "s"} ${wf.published_revisions.join(", ")}.` : "This run completed without publishing a revision."
+            : `This run ${wf.status.toLowerCase().replace(/_/g, " ")}. ${m.revision ? `Revision ${m.revision} remains available` : "No memory revision has been published"}; unprocessed interactions remain available for a later run.`)
         : null,
       stuck
         ? el(

@@ -20,7 +20,9 @@ node --check src/always_on_agents/web/static/app.js
   history it just produced against the current code.
   - It catches non-determinism.
   - It does not prove that Workflows already running on older code can replay.
-    For that, use `workflow.patched()`.
+    Use `workflow.patched()` for command changes and keep captured histories in
+    `tests/histories/` unchanged. Those fixtures check the original session,
+    memory, and workspace paths from commit `7c7118c`.
 
 ## Rules
 

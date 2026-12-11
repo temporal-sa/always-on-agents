@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from datetime import timedelta
 
 import pytest
@@ -9,8 +11,12 @@ from temporalio.client import WorkflowUpdateFailedError
 from temporalio.service import RPCError
 
 from always_on_agents import app, scheduling
+from always_on_agents.activities import agent as agent_activities
+from always_on_agents.domain import WakeUp
+from always_on_agents.store import AppStore, InjectedFault
 
 from .conftest import assert_replays, eventually, running_workers
+from .fake_model import FakeModel
 
 SHARE = "Please share my report with bob@example.com"
 
@@ -113,6 +119,147 @@ async def test_session_closes_and_replays(client, settings, store, workers):
     assert await handle.result() == "closed"
     with pytest.raises((WorkflowUpdateFailedError, RPCError)):  # closed, then completed
         await app.send_session_message(client, "s5", "m2", "anyone there?")
+    await assert_replays(handle)
+
+
+async def test_joined_preferences_are_remembered_once_even_before_approval(client, settings, store, workers):
+    user_id, session_id = "joined-memory", "joined-memory"
+    store.upsert_report("joined-report", user_id, "Weekly briefing", "# Weekly briefing")
+    await app.start_session(client, settings, session_id, user_id)
+    await app.send_session_message(client, session_id, "m1", SHARE)
+    approval = await eventually(lambda: _pending_approval(client, session_id))
+    preferences = {"m2": "Lead with decisions.", "m3": "Keep it to one page."}
+    for message_id, text in preferences.items():
+        assert (await app.send_session_message(client, session_id, message_id, text)).disposition == "joined"
+    # Retrying acceptance must neither add a second source interaction nor
+    # require another user turn before these corrections can become memory.
+    await app.send_session_message(client, session_id, "m2", preferences["m2"])
+
+    async def remembered():
+        _, notes = store.current_memory(user_id)
+        return notes if {f"User preference: {t}" for t in preferences.values()} <= {n.text for n in notes} else None
+
+    assert await eventually(remembered)
+    await app.decide_approval(client, session_id, approval.approval_id, approval.digest, False)
+    await eventually(lambda: _event(client, session_id, "assistant"))
+    handle = app.session_handle(client, session_id)
+    await handle.signal("close")
+    await handle.result()
+    ids = [f"session-{session_id}/message-m{i}" for i in range(1, 4)]
+    assert {i["interaction_id"]: i["text"] for i in store.interactions(ids)} == {
+        ids[0]: SHARE,
+        ids[1]: preferences["m2"],
+        ids[2]: preferences["m3"],
+    }
+    assert store.unprocessed_count(user_id) == 0
+    await assert_replays(handle)
+
+
+async def test_memory_records_messages_in_acceptance_order_without_blocking_turns(
+    client, settings, store, workers, monkeypatch
+):
+    user_id, session_id = "ordered-memory", "ordered-memory"
+    first_started, resume_first = threading.Event(), threading.Event()
+    record_interaction = AppStore.record_interaction
+    inserted: list[str] = []
+    first_attempt = True
+    original = SHARE + ". For future reports, lead with updates."
+    correction = "Actually, lead with decisions instead of updates."
+
+    def delay_first_write(self, user_id, text, interaction_id=None):
+        nonlocal first_attempt
+        if text == original and first_attempt:
+            first_attempt = False
+            first_started.set()
+            assert resume_first.wait(10), "test did not release the first memory write"
+            raise InjectedFault("retry the earlier source interaction")
+        result = record_interaction(self, user_id, text, interaction_id)
+        inserted.append(text)
+        return result
+
+    monkeypatch.setattr(AppStore, "record_interaction", delay_first_write)
+    # Equal timestamps still use insertion order, even when the IDs sort in reverse.
+    monkeypatch.setattr("always_on_agents.store.now_iso", lambda: "2026-01-01T00:00:00.000+00:00")
+    monkeypatch.setattr(agent_activities, "CHAT_MEMORY_BATCH_SIZE", 1)
+    store.upsert_report("ordered-report", user_id, "Weekly report", "# Weekly report")
+    await app.start_session(client, settings, session_id, user_id)
+    handle = app.session_handle(client, session_id)
+    try:
+        assert (await app.send_session_message(client, session_id, "z-original", original)).disposition == "started"
+        assert await asyncio.to_thread(first_started.wait, 5)
+        approval = await eventually(lambda: _pending_approval(client, session_id))
+        assert (await app.send_session_message(client, session_id, "a-correction", correction)).disposition == "joined"
+        await app.decide_approval(client, session_id, approval.approval_id, approval.digest, False)
+        reply = await eventually(lambda: _event(client, session_id, "assistant"))
+        assert correction in reply.text  # The turn progressed while memory was unavailable.
+        assert inserted == []
+        assert store.unprocessed_count(user_id) == 0
+        assert store.current_memory(user_id)[0] == 0
+        await handle.signal("close")
+    finally:
+        resume_first.set()
+
+    await handle.result()  # Closing waits for the first retry and then the correction.
+    assert inserted == [original, correction]
+
+    async def both_remembered():
+        _, notes = store.current_memory(user_id)
+        texts = [n.text for n in notes]
+        return texts if texts == [f"User preference: {original}", f"User preference: {correction}"] else None
+
+    assert await eventually(both_remembered)
+    assert store.unprocessed_count(user_id) == 0
+    await assert_replays(handle)
+
+
+async def test_message_joining_the_final_model_call_is_not_recorded_twice(client, settings, store):
+    user_id, session_id = "late-memory", "late-memory"
+    async with running_workers(client, settings, FakeModel(latency_seconds=0.4)):
+        await app.start_session(client, settings, session_id, user_id)
+        await app.send_session_message(client, session_id, "m1", "hello")
+        await eventually(lambda: _event(client, session_id, "turn_started"))
+        assert (await app.send_session_message(client, session_id, "m2", "Keep it short.")).disposition == "joined"
+
+        async def two_replies():
+            replies = await _events_of(client, session_id, "assistant")
+            return replies if len(replies) == 2 else None
+
+        await eventually(two_replies)
+        handle = app.session_handle(client, session_id)
+        await handle.signal("close")
+        await handle.result()
+        assert store.unprocessed_count(user_id) == 2
+        assert {i["text"] for i in store.interactions([f"session-{session_id}/message-m{i}" for i in (1, 2)])} == {
+            "hello",
+            "Keep it short.",
+        }
+        await assert_replays(handle)
+
+
+async def test_timer_accepted_while_closing_is_not_lost(client, settings, store, workers, monkeypatch):
+    started, resume = threading.Event(), threading.Event()
+    record_interaction = AppStore.record_interaction
+
+    def slow_record(self, *args):
+        started.set()
+        assert resume.wait(10), "test did not release the memory write"
+        return record_interaction(self, *args)
+
+    monkeypatch.setattr(AppStore, "record_interaction", slow_record)
+    await app.start_session(client, settings, "closing-timer", "closing-timer")
+    await app.send_session_message(client, "closing-timer", "m1", "hello")
+    handle = app.session_handle(client, "closing-timer")
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        await eventually(lambda: _event(client, "closing-timer", "assistant"))
+        await handle.signal("close")
+        await eventually(lambda: _event(client, "closing-timer", "session_closed"))
+        await handle.signal("timer_fired", WakeUp("session-closing-timer", "closing-timer", "late-timer", "standup"))
+    finally:
+        resume.set()
+    await handle.result()
+    replies = await _events_of(client, "closing-timer", "assistant")
+    assert len(replies) == 2 and replies[-1].text == "Reminder: standup"
     await assert_replays(handle)
 
 

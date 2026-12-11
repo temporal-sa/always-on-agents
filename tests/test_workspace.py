@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from datetime import timedelta
+
+import pytest
+from temporalio.client import WorkflowUpdateFailedError
 
 from always_on_agents import app
 from always_on_agents.domain import PoolConfig
+from always_on_agents.store import AppStore
 from always_on_agents.workflows.workspace import WorkspaceLeaseWorkflow, WorkspacePoolWorkflow, lease_workflow_id
 
 from .conftest import assert_replays, eventually
@@ -65,6 +71,45 @@ async def test_orphaned_claim_is_reclaimed(client, settings, store, workers):
         return info["vm_id"] in status.ready
 
     await eventually(reclaimed)
+
+
+async def test_finish_waits_for_an_accepted_edit_before_snapshotting(client, settings, store, workers, monkeypatch):
+    started, resume = threading.Event(), threading.Event()
+    write_file = AppStore.write_workspace_file
+
+    def slow_write(self, *args):
+        started.set()
+        assert resume.wait(10), "test did not release the in-flight file write"
+        return write_file(self, *args)
+
+    monkeypatch.setattr(AppStore, "write_workspace_file", slow_write)
+    await app.ensure_pool(client, settings, FAST)
+    await app.open_workspace(client, settings, "writing", idle_timeout=timedelta(minutes=10))
+    lease = client.get_workflow_handle_for(WorkspaceLeaseWorkflow.run, lease_workflow_id("writing"))
+    await eventually(lambda: _stage(lease, "active"))
+    write = asyncio.create_task(app.write_workspace_file(client, store, "writing", "notes.md", "accepted edit"))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        await lease.signal(WorkspaceLeaseWorkflow.finish)
+        await eventually(lambda: _stage(lease, "saving"))
+        assert store.latest_snapshot("writing") is None
+        with pytest.raises(WorkflowUpdateFailedError):
+            await app.write_workspace_file(client, store, "writing", "late.md", "too late")
+    finally:
+        resume.set()
+    await write
+    result = await lease.result()
+    assert result.files_saved == 1
+    assert (store.snapshot_dir("writing", result.snapshot_id) / "notes.md").read_text() == "accepted edit"
+    await assert_replays(lease)
+
+
+def test_a_retried_file_write_cannot_overwrite_a_later_edit(store):
+    vm_id, _ = store.provision_vm("write-dedup")
+    store.write_workspace_file(vm_id, "notes.md", "first", "edit-1")
+    store.write_workspace_file(vm_id, "notes.md", "second", "edit-2")
+    store.write_workspace_file(vm_id, "notes.md", "first", "edit-1")
+    assert (store.vm_dir(vm_id) / "notes.md").read_text() == "second"
 
 
 async def test_untracked_and_unhealthy_vms_are_destroyed(client, settings, store, workers):
