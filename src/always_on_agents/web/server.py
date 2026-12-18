@@ -1,9 +1,8 @@
 """Web frontend for the personal assistant and the original reference examples.
 
-A small FastAPI server over the same helpers the CLI uses (``app.py``), plus
-a static single-page UI. The server is stateless: everything it shows comes
-from Temporal (Workflow queries, Activity and Schedule descriptions) or the
-application's own store.
+Start with ``web/personal.py`` for the main conversation. The remaining
+routes expose the labs through the same helpers as the CLI. The browser
+reads from Temporal and from the application store.
 
 The Portfolio, Briefings, and Memory views are read-only. You act through the Session lab
 (a session Workflow), which schedules briefings and feeds memory itself;
@@ -12,8 +11,8 @@ alerts in Operations.
 
 The session view streams events with Server-Sent Events. Each event's SSE id
 is the session's event sequence number, so when a browser reconnects it sends
-``Last-Event-ID`` and the stream resumes exactly where it left off. That is the
-article's reconnection pattern: closing the page stops nothing in the session.
+``Last-Event-ID`` and the stream resumes where it left off. Closing
+the page leaves the session running.
 
     uv run agent-web            # http://127.0.0.1:8000
 
@@ -60,11 +59,12 @@ from ..worker import connect
 from ..workflows.memory import PUBLICATION_FAILED, MemoryConsolidationWorkflow, batch_run, consolidation_workflow_id
 from ..workflows.session import MESSAGE_BYTES
 from ..workflows.workspace import WorkspaceLeaseWorkflow, WorkspacePoolWorkflow, lease_workflow_id
+from .personal import register_personal_routes
 
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_ID_LENGTH = 48
 MESSAGE_CHAR_LIMIT = 4000
-# agent(constraint): web/static/app.js has the same SAFE_ID rules. Change both.
+# agent(constraint): web/static/ui.js has the same SAFE_ID rules. Change both.
 SAFE_ID = re.compile(rf"[A-Za-z0-9_-]{{1,{MAX_ID_LENGTH}}}")
 SAFE_FILE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
 STREAM_POLL_SECONDS = 0.5
@@ -175,19 +175,19 @@ async def _execution_state(client: Client, workflow_id: str) -> dict[str, Any]:
 def create_app(client: Client | None = None, settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     store = AppStore(settings.data_dir)
-    holder: dict[str, Client | None] = {"client": client}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        if holder["client"] is None:
-            holder["client"] = await connect()
+        nonlocal client
+        if client is None:
+            client = await connect()
         yield
 
     api = FastAPI(title="Always-on assistant", lifespan=lifespan)
 
     def tc() -> Client:
-        assert holder["client"] is not None
-        return holder["client"]
+        assert client is not None
+        return client
 
     @api.exception_handler(RPCError)
     async def _rpc_error(_: Request, err: RPCError) -> JSONResponse:
@@ -200,9 +200,7 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
         cause = getattr(err.cause, "message", None) or str(err.cause or err)
         return JSONResponse({"detail": cause}, status_code=409)
 
-    from .personal import register
-
-    register(api, tc, settings, store, _check_id)
+    register_personal_routes(api, tc, settings, store, _check_id)
 
     # -- config ------------------------------------------------------------------
 
@@ -598,9 +596,9 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
 
 def main() -> None:
     load_dotenv()
-    parser = argparse.ArgumentParser(description="Web frontend for the briefing assistant")
+    parser = argparse.ArgumentParser(description="Local web app for the always-on Temporal assistant and examples")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--port", type=int, default=os.getenv("AGENT_WEB_PORT", "8000"))
     args = parser.parse_args()
 
     import uvicorn

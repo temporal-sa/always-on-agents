@@ -19,6 +19,9 @@ from .agent.sample_data import CONNECTED_APPS, DOCUMENTS, SAMPLE_EVENTS
 if TYPE_CHECKING:
     from .store import AppStore
 
+MAX_ACTIVE_GOALS = 16
+INACTIVE_GOALS_TO_KEEP = 12
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS assistant_profiles (owner TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS assistant_events (
@@ -92,18 +95,18 @@ def configure(store: AppStore, user: str, enabled: bool, timezone: str, morning_
         raise ValueError("Choose a local time in HH:MM format.")
     now = datetime.now(UTC)
     with store._tx() as db:
-        p = _profile(db, user)
-        if (p["enabled"], p["timezone"], p["morning_at"]) == (enabled, timezone, morning_at):
+        profile = _profile(db, user)
+        if (profile["enabled"], profile["timezone"], profile["morning_at"]) == (enabled, timezone, morning_at):
             return
-        starting = enabled and not p["enabled"]
-        p.update(enabled=enabled, timezone=timezone, morning_at=morning_at, revision=p["revision"] + 1)
-        p["next_morning"] = _next_morning(now, p) if enabled else ""
-        _save(db, user, p)
+        starting = enabled and not profile["enabled"]
+        profile.update(enabled=enabled, timezone=timezone, morning_at=morning_at, revision=profile["revision"] + 1)
+        profile["next_morning"] = _next_morning(now, profile) if enabled else ""
+        _save(db, user, profile)
         if starting:
             _insert(
                 db,
                 user,
-                f"start:{p['revision']}",
+                f"start:{profile['revision']}",
                 "start",
                 "Connected apps",
                 "Review the sample inbox, calendar and team chat. Prepare a first brief.",
@@ -113,12 +116,12 @@ def configure(store: AppStore, user: str, enabled: bool, timezone: str, morning_
 
 def pause_goal(store, user, goal_id):
     with store._tx() as db:
-        p = _profile(db, user)
-        goal = next((g for g in p["goals"] if g["id"] == goal_id), None)
+        profile = _profile(db, user)
+        goal = next((g for g in profile["goals"] if g["id"] == goal_id), None)
         if not goal:
             raise ValueError("Goal not found.")
         goal.update(status="paused", wake_at="")
-        _save(db, user, p)
+        _save(db, user, profile)
 
 
 def _pending(db, user):
@@ -134,23 +137,23 @@ def next_event(store: AppStore, user: str, now: datetime) -> dict:
         # committing the next occurrence, then reread the current definition.
         if event := _pending(db, user):
             return {"id": event["id"], "source": event["source"]}
-        p = _profile(db, user)
-        if p["enabled"] and p["next_morning"] <= now.isoformat():
-            key = f"morning:{p['revision']}:{p['next_morning']}"
+        profile = _profile(db, user)
+        if profile["enabled"] and profile["next_morning"] <= now.isoformat():
+            key = f"morning:{profile['revision']}:{profile['next_morning']}"
             _insert(
                 db, user, key, "morning", "Daily brief", "What matters today? Include changes and open decisions.", now
             )
-            p["next_morning"] = _next_morning(now, p)
-            _save(db, user, p)
+            profile["next_morning"] = _next_morning(now, profile)
+            _save(db, user, profile)
             return {"id": key, "source": "morning"}
-        for goal in p["goals"]:
+        for goal in profile["goals"]:
             if goal["wake_at"] and goal["wake_at"] <= now.isoformat():
                 key = f"follow:{goal['id']}:{goal['wake_at']}"
                 _insert(db, user, key, "follow_up", "Goal check", goal["title"] + " — " + goal["next_step"], now)
                 goal["wake_at"] = ""
-                _save(db, user, p)
+                _save(db, user, profile)
                 return {"id": key, "source": "follow_up"}
-        waits = [p["next_morning"], *(goal["wake_at"] for goal in p["goals"])]
+        waits = [profile["next_morning"], *(goal["wake_at"] for goal in profile["goals"])]
         return {"due": min(filter(None, waits), default="")}
 
 
@@ -190,11 +193,12 @@ def _attach_routes(db, user, timeline):
     """Read the routes used at the time, even if today's configuration has changed."""
     calls = {}
     for item in timeline:
-        if item["status"] != "done":
-            continue
-        calls[task_key(user, item["id"])] = (item, "")
+        if item["status"] == "done":
+            calls[task_key(user, item["id"])] = (item, "")
+        # A helper can finish before the assistant has processed its answer.
         if item["source"] == "research":
             task = item["id"].removeprefix("research:")
+            item["research_workflow_id"] = research_workflow_id(task)
             for step, label in (("draft", "Draft"), ("verify", "Verification")):
                 calls[f"research-{task}/{step}"] = (item, label)
     if not calls:
@@ -223,7 +227,7 @@ def _attach_routes(db, user, timeline):
 
 def view(store, user):
     with store._conn() as db:
-        p = _profile(db, user)
+        profile = _profile(db, user)
         timeline = _history(db, user, datetime.now(UTC))
         _attach_routes(db, user, timeline)
         deliveries = [
@@ -234,12 +238,12 @@ def view(store, user):
             )
         ]
     return dict(
-        p,
+        profile,
         user_id=user,
         workflow_id="assistant-" + user,
         timeline=timeline,
         samples=SAMPLE_EVENTS,
-        connected_apps=CONNECTED_APPS if p["enabled"] else [],
+        connected_apps=CONNECTED_APPS if profile["enabled"] else [],
         deliveries=deliveries,
     )
 
@@ -247,7 +251,7 @@ def view(store, user):
 def context_for(store, user, key):
     with store._conn() as db:
         now = datetime.now(UTC)
-        p = _profile(db, user)
+        profile = _profile(db, user)
         current = db.execute("SELECT * FROM assistant_events WHERE owner=? AND id=?", (user, key)).fetchone()
         history = db.execute(
             """SELECT source,sender,text,reply,created_at,card FROM assistant_events
@@ -264,22 +268,26 @@ def context_for(store, user, key):
     return {
         "user_id": user,
         "turn_id": task_key(user, key),
-        "now": now.astimezone(ZoneInfo(p["timezone"])).isoformat(),
+        "now": now.astimezone(ZoneInfo(profile["timezone"])).isoformat(),
         "event": _event(current, now),
         "recent": prior,
-        "goals": p["goals"],
-        "rules": p["rules"],
-        "preferences": p["preferences"],
-        "connected_apps": CONNECTED_APPS if p["enabled"] else [],
-        "documents": DOCUMENTS if p["enabled"] else [],
+        "goals": profile["goals"],
+        "rules": profile["rules"],
+        "preferences": profile["preferences"],
+        "connected_apps": CONNECTED_APPS if profile["enabled"] else [],
+        "documents": DOCUMENTS if profile["enabled"] else [],
     }
+
+
+def research_workflow_id(task_id: str) -> str:
+    return f"assistant-research-{task_id}"
 
 
 def task_key(user: str, key: str) -> str:
     return hashlib.sha256(json.dumps([user, key]).encode()).hexdigest()
 
 
-def _goal(p, event, plan, now):
+def _apply_goal(profile, event, plan, now):
     action = plan["goal_action"]
     if not action:
         return
@@ -291,20 +299,23 @@ def _goal(p, event, plan, now):
         and event["id"].startswith("follow:" + plan["goal_id"] + ":")
     ):
         return
-    goals = p["goals"]
+    goals = profile["goals"]
+    at_capacity = sum(g["status"] == "active" for g in goals) >= MAX_ACTIVE_GOALS
     if action == "create":
-        if sum(g["status"] == "active" for g in goals) >= 16:
+        if at_capacity:
             raise ValueError("Pause an active goal before adding another.")
         goal = {"id": str(event["seq"]), "title": plan["goal_title"], "status": "active"}
         goals.insert(0, goal)
-        p["goals"] = [g for g in goals if g["status"] == "active"] + [g for g in goals if g["status"] != "active"][:12]
+        active = [g for g in goals if g["status"] == "active"]
+        inactive = [g for g in goals if g["status"] != "active"]
+        profile["goals"] = active + inactive[:INACTIVE_GOALS_TO_KEEP]
     else:
         goal = next((g for g in goals if g["id"] == plan["goal_id"]), None)
         if not goal:
             raise ValueError("I can’t find that goal. Check Goals for its current name.")
         if not owner and goal["status"] != "active":
             return
-        if action == "update" and goal["status"] != "active" and sum(g["status"] == "active" for g in goals) >= 16:
+        if action == "update" and goal["status"] != "active" and at_capacity:
             raise ValueError("Pause an active goal before resuming another.")
         goal["status"] = {"update": "active", "pause": "paused", "done": "done"}[action]
     goal["next_step"] = plan["next_step"] or goal.get("next_step", "")
@@ -313,8 +324,8 @@ def _goal(p, event, plan, now):
     )
 
 
-def _mode(p, recipient):
-    return next((r["mode"] for r in p["rules"] if r["recipient"] == recipient), "ask")
+def _mode(profile, recipient):
+    return next((r["mode"] for r in profile["rules"] if r["recipient"] == recipient), "ask")
 
 
 def _send(db, user, key, card, now):
@@ -332,7 +343,7 @@ def _direct_send(text: str, recipient: str) -> bool:
     return bool(re.fullmatch(pattern + re.escape(recipient) + r"[.!]?", text.strip().lower()))
 
 
-def _proposal(user, p, event, plan, now):
+def _proposal(user, profile, event, plan, now):
     action = plan["action"]
     if action == "none":
         return None
@@ -350,10 +361,8 @@ def _proposal(user, p, event, plan, now):
         "expires_at": (now + timedelta(hours=24)).isoformat(),
     }
     card["digest"] = task_key(user, json.dumps([event["id"], card], sort_keys=True))
-    if not rule:
-        mode = _mode(p, recipient)
-        if mode == "block":
-            card["status"] = "blocked"
+    if not rule and _mode(profile, recipient) == "block":
+        card["status"] = "blocked"
     return card
 
 
@@ -393,30 +402,47 @@ def finish(store, user, key, plan, *, failed=False):
         event = db.execute("SELECT * FROM assistant_events WHERE owner=? AND id=?", (user, key)).fetchone()
         if event["status"] != "queued":
             return
-        p = _profile(db, user)
+        profile = _profile(db, user)
         card = None
-        if _obsolete(event, p):
+        if _obsolete(event, profile):
             plan = {"reply": "Skipped because the schedule changed.", "attention": "quiet"}
             failed = False
         elif (
             not failed
             and event["source"] == "user"
             and plan["action"] == "send"
-            and _mode(p, plan["recipient"]) != "block"
+            and _mode(profile, plan["recipient"]) != "block"
             and _direct_send(event["text"], plan["recipient"])
         ):
-            plan = {"reply": _send_saved_draft(db, user, p, plan["recipient"], now), "attention": "notify"}
+            plan = {"reply": _send_saved_draft(db, user, profile, plan["recipient"], now), "attention": "notify"}
         elif not failed:
-            _goal(p, event, plan, now)
+            _apply_goal(profile, event, plan, now)
             if event["source"] == "user" and plan["preference"]:
-                p["preferences"] = [*p["preferences"], plan["preference"]][-12:]
-            card = _proposal(user, p, event, plan, now)
-            _save(db, user, p)
+                profile["preferences"] = [*profile["preferences"], plan["preference"]][-12:]
+            card = _proposal(user, profile, event, plan, now)
+            _save(db, user, profile)
         attention = "notify" if event["source"] == "user" or card else plan["attention"]
         db.execute(
             "UPDATE assistant_events SET status=?,reply=?,attention=?,card=? WHERE owner=? AND id=?",
             ("failed" if failed else "done", plan["reply"], attention, json.dumps(card) if card else None, user, key),
         )
+
+
+def _approve_rule(db, user, seq, profile, card):
+    recipient = card["recipient"]
+    profile["rules"] = [r for r in profile["rules"] if r["recipient"] != recipient]
+    profile["rules"].append({"recipient": recipient, "mode": card["mode"]})
+    _save(db, user, profile)
+    # Older approvals cannot restore superseded permissions. A block also
+    # invalidates drafts that arrived while the owner was reviewing the rule.
+    db.execute(
+        """UPDATE assistant_events SET card=json_set(card,'$.status','superseded')
+        WHERE owner=? AND json_extract(card,'$.recipient')=?
+        AND json_extract(card,'$.status')='pending'
+        AND (seq<? OR (?='block' AND json_extract(card,'$.kind')='send'))""",
+        (user, recipient, seq, card["mode"]),
+    )
+    card["status"] = "approved"
 
 
 def review(store, user, key, digest, approve):
@@ -431,24 +457,14 @@ def review(store, user, key, digest, approve):
             if (approve and card["status"] in {"sent", "approved"}) or (not approve and card["status"] == "denied"):
                 return card["status"]
             raise ValueError("This proposal is no longer pending.")
-        p = _profile(db, user)
+        profile = _profile(db, user)
         recipient = card["recipient"]
         if not approve:
             card["status"] = "denied"
         elif card["kind"] == "rule":
-            p["rules"] = [r for r in p["rules"] if r["recipient"] != recipient]
-            p["rules"].append({"recipient": recipient, "mode": card["mode"]})
-            _save(db, user, p)
-            # An old confirm button must never restore a superseded permission.
-            db.execute(
-                """UPDATE assistant_events SET card=json_set(card,'$.status','superseded')
-                WHERE owner=? AND card IS NOT NULL AND json_extract(card,'$.recipient')=?
-                AND json_extract(card,'$.status')='pending' AND seq<?""",
-                (user, recipient, row["seq"]),
-            )
-            card["status"] = "approved"
+            _approve_rule(db, user, row["seq"], profile, card)
         else:
-            if _mode(p, recipient) == "block":
+            if _mode(profile, recipient) == "block":
                 raise ValueError("The current permission blocks delivery to this recipient.")
             _send(db, user, key, card, now)
         db.execute("UPDATE assistant_events SET card=? WHERE owner=? AND id=?", (json.dumps(card), user, key))

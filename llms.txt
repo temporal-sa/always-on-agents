@@ -4,7 +4,8 @@
 
 Each entry below names one durable-execution pattern, the Temporal API that implements it, and the file that shows it. The code comments explain the reasoning. Lines tagged `agent(invariant|trade-off|constraint)` state rules that must hold when the code changes.
 
-- [Quickstart](README.md#quickstart): Start the local Temporal server, worker, and browser app. Configure a model provider before running the worker.
+- [Quickstart](README.md#quickstart) exercises a real Temporal server, worker replacement, deduplication and replay without model credentials.
+- [Interactive app](README.md#try-the-assistant) starts the server, worker and web app together with a real model. The [architecture](README.md#what-wakes-a-conversation) maps automations, agent and compute to their source files.
 
 ## Personal assistant
 
@@ -14,7 +15,7 @@ Each entry below names one durable-execution pattern, the Temporal API that impl
 - [inbox.py](src/always_on_agents/inbox.py) owns local receipts, schedules, goals, exact draft approvals and standing permissions.
 - [AssistantResearchWorkflow](src/always_on_agents/workflows/assistant_research.py) records the evidence, synthesis and verification separately. It leases a workspace for the archive and returns through the inbox.
 - [Slack setup](docs/slack.md) describes owner DMs and optional read-only channel monitoring.
-- [Reference examples](docs/reference.md) describes the separate Session lab, portfolio, briefing, memory and workspace examples.
+- [Reference examples](docs/reference.md) describe the separate Session lab, portfolio, briefing, memory and workspace examples.
 
 ## Scheduling
 
@@ -70,7 +71,7 @@ Each entry below names one durable-execution pattern, the Temporal API that impl
 ## Testing
 
 - [tests/conftest.py](tests/conftest.py): Tests run against `WorkflowEnvironment.start_local`. `assert_replays` replays each Workflow's history with `Replayer` to catch non-determinism.
-- [README.md: Recovery drills](README.md): Fault injection and an operation log show what repeats after a crash and what doesn't.
+- [Recovery drills](docs/reference.md#recovery-drills) use fault injection and the operation log to show which steps repeat after a crash.
 
 ## Optional
 

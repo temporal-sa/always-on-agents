@@ -9,6 +9,7 @@ import re
 import httpx
 from temporalio.exceptions import ApplicationError
 
+from .agent.personal import EMAIL_ADDRESS, FIELDS, plan_schema, validate_plan
 from .domain import ModelRequest, ModelResponse
 from .llm import retry_delay
 
@@ -91,26 +92,17 @@ class OllamaModel:
 
     async def _personal(self, client, request) -> ModelResponse:
         """Small local models select an intent first, then fill only that action's fields."""
-        from .agent.personal import FIELDS, validate_plan
-
         context = json.loads(request.messages[-1]["content"])
         event = context["event"]
         sender = _reply_address(event)
         intents = _intents(event, context.get("goals", []), sender)
-        # Earlier emails often contain requests of their own. Leave them out of
-        # intent selection when the owner asks for a change or a check-in.
-        keys = ["now", "goals", "rules", "preferences"]
-        if event["source"] in {"start", "morning", "calendar", "mail", "follow_up"} or (
-            event["source"] == "user" and not ({"create", "rule", "remember"} & set(intents))
-        ):
-            keys += ["connected_apps", "documents", "recent"]
-        messages = _event_messages(context, keys)
+        messages = _event_messages(context, intents)
         fields = {
             "intent": {"type": "string", "enum": intents},
             "attention": FIELDS["attention"],
             "reply": FIELDS["reply"],
         }
-        first = await self._chat(client, request, INTENT_PROMPT, messages, _schema(fields))
+        first = await self._chat(client, request, INTENT_PROMPT, messages, plan_schema(fields))
         if first.stop_reason != "end_turn":
             return first
         plan = _fields(first, fields)
@@ -118,54 +110,72 @@ class OllamaModel:
         if event["source"] in {"user", "start", "morning", "research", "follow_up"}:
             plan["attention"] = "notify"
         if intent != "answer":
-            if intent in {"draft", "send", "research"}:
-                messages = _event_messages(context, [*keys, "connected_apps", "documents", "recent"])
-            details = {key: FIELDS[key] for key in PARAMETERS[intent]}
-            if sender and intent == "draft":
-                details["recipient"] = {"type": "string", "enum": [sender]}
-            if "mode" in details:
-                details["mode"] = {"type": "string", "enum": ["allow", "block", "ask"]}
-            if "goal_id" in details:
-                details["goal_id"] = {"type": "string", "enum": [g["id"] for g in context["goals"]]}
+            details = _action_fields(intent, sender, context)
+            messages = _event_messages(context, intents, action=intent)
             prompt = (
                 request.system
                 + f"\nExtract only the parameters for {intent}. Use minutes 0 if no follow-up is required."
             )
-            second = await self._chat(client, request, prompt, messages, _schema(details))
+            second = await self._chat(client, request, prompt, messages, plan_schema(details))
             if second.stop_reason != "end_turn":
                 return second
             plan.update(_fields(second, details))
             first.input_tokens += second.input_tokens
             first.output_tokens += second.output_tokens
-            if "recipient" in plan and (match := re.fullmatch(r"[^<>]*<([^<>]+)>", plan["recipient"].strip())):
-                plan["recipient"] = match[1]
-            if "minutes" in plan and event["source"] == "user":
-                waits = re.findall(r"\bin (\d{1,4}) (minute|hour|day)s?\b", event["text"], re.I)
-                if len(waits) == 1:
-                    count, unit = waits[0]
-                    plan["minutes"] = int(count) * {"minute": 1, "hour": 60, "day": 1440}[unit.lower()]
-            if intent == "research":
-                if not plan["research"].strip():
-                    raise ValueError("Missing research question")
-                # The helper has the evidence. Acknowledge the handoff here and
-                # leave conclusions to the separately recorded verification step.
-                plan["reply"] = "I’ll check the sources in the background and report back here."
-            elif intent in {"draft", "send", "rule"}:
-                plan["action"] = intent
-                # Only the application knows whether an action was approved or sent.
-                plan["reply"] = (
-                    "Please review the proposed permission." if intent == "rule" else "Here’s the proposed email."
-                )
-            elif intent in {"create", "update", "pause", "done"}:
-                plan["goal_action"] = intent
-                if intent == "create" and plan["minutes"]:
-                    unit = "minute" if plan["minutes"] == 1 else "minutes"
-                    plan["reply"] = f"I’ll check back in {plan['minutes']} {unit} about {plan['goal_title']}."
+            _normalize_action(plan, intent, event)
+
         first.content = [{"type": "text", "text": json.dumps(validate_plan(plan), ensure_ascii=False)}]
         return first
 
 
-def _event_messages(context, keys):
+def _action_fields(intent: str, sender: str | None, context: dict) -> dict:
+    details = {key: FIELDS[key] for key in PARAMETERS[intent]}
+    if sender and intent == "draft":
+        details["recipient"] = {"type": "string", "enum": [sender]}
+    if "mode" in details:
+        details["mode"] = {"type": "string", "enum": ["allow", "block", "ask"]}
+    if "goal_id" in details:
+        details["goal_id"] = {"type": "string", "enum": [g["id"] for g in context["goals"]]}
+    return details
+
+
+def _normalize_action(plan: dict, intent: str, event: dict) -> None:
+    """Preserve explicit timing and describe only the proposal the app can review."""
+    if "recipient" in plan and (match := re.fullmatch(r"[^<>]*<([^<>]+)>", plan["recipient"].strip())):
+        plan["recipient"] = match[1]
+    if "minutes" in plan and event["source"] == "user":
+        waits = re.findall(r"\bin (\d{1,4}) (minute|hour|day)s?\b", event["text"], re.I)
+        if len(waits) == 1:
+            count, unit = waits[0]
+            plan["minutes"] = int(count) * {"minute": 1, "hour": 60, "day": 1440}[unit.lower()]
+    if intent == "research":
+        if not plan["research"].strip():
+            raise ValueError("Missing research question")
+        # The helper has the evidence. Acknowledge the handoff here and
+        # leave conclusions to the separately recorded verification step.
+        plan["reply"] = "I’ll check the sources in the background and report back here."
+    elif intent in {"draft", "send", "rule"}:
+        plan["action"] = intent
+        # Only the application knows whether an action was approved or sent.
+        plan["reply"] = "Please review the proposed permission." if intent == "rule" else "Here’s the proposed email."
+    elif intent in {"create", "update", "pause", "done"}:
+        plan["goal_action"] = intent
+        if intent == "create" and plan["minutes"]:
+            unit = "minute" if plan["minutes"] == 1 else "minutes"
+            plan["reply"] = f"I’ll check back in {plan['minutes']} {unit} about {plan['goal_title']}."
+
+
+def _event_messages(context: dict, intents: list[str], *, action: str | None = None) -> list[dict]:
+    # Earlier emails can contain requests. Exclude them when interpreting
+    # an owner's command, then restore the evidence for drafting or research.
+    source = context["event"]["source"]
+    keys = ["now", "goals", "rules", "preferences"]
+    if (
+        source in {"start", "morning", "calendar", "mail", "follow_up"}
+        or (source == "user" and {"create", "rule", "remember"}.isdisjoint(intents))
+        or action in {"draft", "send", "research"}
+    ):
+        keys += ["connected_apps", "documents", "recent"]
     background = {key: context[key] for key in keys if key in context}
     event = {key: context["event"][key] for key in ("source", "sender", "text")}
     text = f"Background evidence only\n{json.dumps(background, ensure_ascii=False)}\n\nCurrent event\n{json.dumps(event, ensure_ascii=False)}"
@@ -198,8 +208,6 @@ PARAMETERS = {
 
 def _reply_address(event):
     """Only offer replies to inbound mail with an unambiguous sender address."""
-    from .agent.personal import EMAIL_ADDRESS
-
     if event["source"] != "mail":
         return None
     sender = event["sender"].strip()
@@ -211,50 +219,48 @@ def _reply_address(event):
 def _intents(event, goals, sender):
     choices = ["answer"]
     source, text = event["source"], event["text"]
-    if source == "user":
-        # Direct commands can narrow the schema. Questions and ambiguous
-        # requests must still allow a plain answer without any action.
-        if re.fullmatch(
-            r"(?:please )?(?:always allow|always block|never allow|always ask before sending) (?:email|mail) to [^\s@]+@[^\s@]+",
-            text.strip(),
-            re.I,
-        ):
-            return ["rule"]
-        if re.match(
-            r"^(?:please )?(?:compare|research|investigate|prepare|check|look into)\b[^.!?]*\bin the background\b",
-            text.strip(),
-            re.I,
-        ) and not re.search(r"\b(not|never|no|don't|unless|if)\b", text, re.I):
-            return ["research"]
-        if not goals and re.search(
-            r"(?:^|[.!]\s+)(?:please )?(?:check back|follow up|remind me) in [1-9]\d{0,3} (?:minute|hour|day)s?[.!]?$",
-            text.strip(),
-            re.I,
-        ):
-            return ["create"]
-        if re.search(
-            r"\b(track|monitor|remind|reminder|check back|follow up|goal|keep an eye|every|tomorrow|in \d+)\b",
-            text,
-            re.I,
-        ):
-            choices.append("create")
-        if re.search(r"\b(research|investigate|background|deep dive)\b", text, re.I):
-            choices.append("research")
-        if re.search(r"\b(remember|preference|prefer)\b", text, re.I):
-            choices.append("remember")
-        if re.search(r"@|\b(email|mail|draft|send|reply to|permission|allow|block)\b", text, re.I):
-            choices.extend(["rule", "draft", "send"])
-        if goals:
-            choices.extend(["update", "pause", "done"])
-    elif source == "follow_up" and goals:
-        choices.append("update")
-    elif sender:
-        choices.append("draft")
+    if source != "user":
+        if source == "follow_up" and goals:
+            choices.append("update")
+        elif sender:
+            choices.append("draft")
+        return choices
+
+    # Direct commands can narrow the schema. Questions and ambiguous
+    # requests must still allow a plain answer without any action.
+    if re.fullmatch(
+        r"(?:please )?(?:always allow|always block|never allow|always ask before sending) (?:email|mail) to [^\s@]+@[^\s@]+",
+        text.strip(),
+        re.I,
+    ):
+        return ["rule"]
+    if re.match(
+        r"^(?:please )?(?:compare|research|investigate|prepare|check|look into)\b[^.!?]*\bin the background\b",
+        text.strip(),
+        re.I,
+    ) and not re.search(r"\b(not|never|no|don't|unless|if)\b", text, re.I):
+        return ["research"]
+    if not goals and re.search(
+        r"(?:^|[.!]\s+)(?:please )?(?:check back|follow up|remind me) in [1-9]\d{0,3} (?:minute|hour|day)s?[.!]?$",
+        text.strip(),
+        re.I,
+    ):
+        return ["create"]
+    if re.search(
+        r"\b(track|monitor|remind|reminder|check back|follow up|goal|keep an eye|every|tomorrow|in \d+)\b",
+        text,
+        re.I,
+    ):
+        choices.append("create")
+    if re.search(r"\b(research|investigate|background|deep dive)\b", text, re.I):
+        choices.append("research")
+    if re.search(r"\b(remember|preference|prefer)\b", text, re.I):
+        choices.append("remember")
+    if re.search(r"@|\b(email|mail|draft|send|reply to|permission|allow|block)\b", text, re.I):
+        choices.extend(["rule", "draft", "send"])
+    if goals:
+        choices.extend(["update", "pause", "done"])
     return choices
-
-
-def _schema(fields):
-    return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
 
 
 def _fields(result, fields):

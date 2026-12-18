@@ -1,20 +1,11 @@
-"""Model clients for Claude, Amazon Bedrock, OpenAI and local Ollama.
+"""Build one model client per target and route each Activity request by purpose.
 
-``build_model`` shares one client per target across purpose-specific routes. Every
-client has the same one-method shape, ``complete(ModelRequest) ->
-ModelResponse``, so Activities and Workflows never know which provider
-answered. The conversation is kept in the Claude Messages format throughout,
-and the OpenAI adapter (``llm_openai.py``) translates at the edge.
+Each client accepts the same Claude Messages conversation and returns a
+ModelResponse. Adapters translate to the provider's format at the edge.
 
-Every client is called only from Activities. Retries belong to Temporal, so
-each SDK client is created with ``max_retries=0`` and errors are classified
-into retryable and non-retryable ``ApplicationError``s.
-
-Why not let the SDK retry too? Two retry layers multiply. With the SDK's
-default of two retries, ten Temporal attempts could make thirty calls, and
-Temporal's history would show only ten. With one layer, the Activity's retry
-policy is the whole story. A rate limit's ``retry-after`` becomes
-``next_retry_delay``, so Temporal waits exactly as long as the API asked.
+Temporal owns retries. Disabling SDK retries avoids multiplying API
+calls inside each Activity attempt. A provider's retry-after header becomes the
+next_retry_delay on the ApplicationError.
 """
 
 from __future__ import annotations

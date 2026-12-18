@@ -166,7 +166,7 @@ td.mono { word-break: break-all; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; overflow-wrap: anywhere; min-width: 0; }
 
-/* ---------- assistant ---------- */
+/* ---------- session lab ---------- */
 .chat-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 16px; height: calc(100vh - 142px); min-height: 460px; }
 .chat-wrap > aside { overflow-y: auto; }
 .chat {

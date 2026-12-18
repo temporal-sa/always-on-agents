@@ -2,11 +2,12 @@
 
 Start with the [personal assistant](../README.md). It keeps one conversation
 per user and can wake up for new events, scheduled work and research results.
-The original portfolio and briefing examples use separate conversations,
-schedules and memory. Open **Examples → Session lab** to try them. Use
+The portfolio and briefing labs keep their conversations, schedules and
+memory separate from the personal assistant. Open **Examples → Session lab** to try them. Use
 **Back to assistant** to return to the personal assistant.
 
 [CLI walkthrough](#cli-walkthrough) · [Model providers](#model-providers) ·
+[Model routing](#model-routing) · [Reading the code](#reading-the-code) ·
 [Article to code](#article-to-code) · [Recovery drills](#recovery-drills) ·
 [Design notes](#design-notes) · [Tests](#tests)
 
@@ -15,7 +16,8 @@ schedules and memory. Open **Examples → Session lab** to try them. Use
 ### CLI walkthrough
 
 Run the commands from the repository root with Temporal and the worker running.
-Use the same shell throughout each example. The first command creates a fresh
+If you used the launcher, copy the [local connection settings](../README.md#recovery-drills)
+into the CLI terminal first. Use the same shell throughout each example. The first command creates a fresh
 demo user so a second walkthrough has its own reports and delivery history.
 Keep the same IDs when retrying an individual submission.
 
@@ -167,7 +169,8 @@ variables take precedence over values in that file. When signing in with
 
 #### Shared provider behavior
 
-- Inference clients use `max_retries=0`, so Temporal owns Activity retries.
+- Hosted model SDKs use `max_retries=0`. Ollama uses a direct HTTP request.
+  Temporal handles Activity retries.
 - Errors are classified as retryable (429, 5xx, connection) or not (400,
   401, 403, 404, and OpenAI's `insufficient_quota`). `retry-after` becomes
   the next retry delay.
@@ -256,6 +259,10 @@ uv run --locked pytest -q tests/test_routing.py::test_research_route_and_recover
 
 ### Temporal Cloud
 
+Start the worker and web server in separate terminals for Cloud. The
+[local launcher](../scripts/run-local.sh) always uses its own dev server and
+the `default` namespace.
+
 The worker, CLI, and web server use Temporal's standard environment
 configuration. Set `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, and
 `TEMPORAL_API_KEY`, or use a TOML profile. Use a namespace with Standalone
@@ -292,6 +299,8 @@ experimental [Temporal Agent Kit](https://github.com/temporal-community/temporal
 It does not depend on the Kit.
 
 ## Architecture
+
+The following diagrams trace the labs. For the main app, see [what wakes the personal assistant](../README.md#what-wakes-a-conversation).
 
 ### Scheduled checks and delivery
 
@@ -379,12 +388,18 @@ src/always_on_agents/
   inbox.py             inbox, goals, permissions, review decisions and delivery receipts
   agent/personal.py    existing agent function and validation of its proposed actions
   workflows/assistant.py  personal assistant wake-ups, turns and delegation
+  activities/assistant.py  read the inbox, call the agent, save its proposal
+  workflows/assistant_research.py  run expensive steps and borrow a workspace
+  activities/assistant_research.py  collect, draft, verify, archive and return results
   slack_bot.py         optional Slack owner DM and channel adapter
   scheduling.py        schedule_briefing (Standalone Activity + start delay), Schedules
   app.py               application entry points: record feedback, open workspace, session calls
   worker.py            one worker process for the interactive, scheduled, and background queues
   cli.py               `agent` command for demos and drills
   domain.py            dataclasses passed between clients, Workflows, and Activities
+  config.py            settings, queue names and model defaults
+  routing.py           select a provider and model by task and Activity attempt
+  llm_ollama.py        models served locally by Ollama
   llm.py               model clients: Claude (Claude API or Bedrock), Temporal-friendly error handling
   llm_openai.py        OpenAI models (Responses API), translated to and from the Claude message format
   store.py             the application's own systems, simulated: SQLite memory store, reports,
@@ -393,6 +408,11 @@ src/always_on_agents/
   activities/          portfolio, agent, research, memory, workspace Activities, plus heartbeats
   workflows/           portfolio check/report/delivery, briefing/research, memory, workspace, session
   web/                 FastAPI server and a no-build HTML/JS frontend (`agent-web`)
+  web/static/app.js    navigation and page setup, with shared browser helpers in ui.js
+  web/static/home.js   personal assistant
+  web/static/session.js  session lab
+  web/static/reports.js  read-only labs
+  web/static/operations.js  workspaces and operations
 tests/                 tests against a local dev server
 AGENTS.md              rules for coding agents and the commands that check a change (CLAUDE.md imports it)
 llms.txt               an index of the patterns, for LLM retrieval
@@ -702,7 +722,8 @@ Temporal can run an Activity more than once. The sample uses the following keys 
 | Portfolio delivery | independent child Workflow with `ABANDON` parent-close policy. The local provider commits message ID and coverage in one transaction |
 | Sharing a report | the approval ID. A retry can confirm a previously recorded share after the deadline. A new share requires an unexpired approval. |
 | Chat send and source interaction | The client reuses its message ID on retry. Exact retries share an Update ID. The session rejects changed text or delivery mode for a retained message ID. The source record is keyed by session and message ID. |
-| Research job | `research-{turn_id}-{tool_use_id}`. A replayed tool submission returns that job, including once it has ended. |
+| Personal research | `assistant-research-{task_id}` identifies the helper. The inbox deduplicates its return under `research:{task_id}`. |
+| Session lab research job | `research-{turn_id}-{tool_use_id}`. A replayed tool submission returns that job, including once it has ended. |
 | Session wake-up | Each timer ID names a delayed Activity. Cancellation checks the job's outcome before confirming. A late or repeated signal cannot recreate a removed timer. |
 | VM creation | a request id generated by the pool. The provider deduplicates on it |
 | Workspace ownership | the owner Workflow Run ID fences file operations and cleanup through the local provider |
@@ -770,16 +791,18 @@ The application ledger supplies persistent delivery deduplication here.
 ## Tests
 
 ```bash
-uv run pytest
+uv run --locked pytest
 ```
 
-For the optional [Slack adapter](slack.md) tests, use `uv run --extra slack pytest`.
+For the optional [Slack adapter](slack.md) tests, use `uv run --locked --extra slack pytest`.
 The suite starts an isolated Temporal dev server using the installed CLI or
 the SDK's download. Tests use [a deterministic model fixture](../tests/fake_model.py)
 and mock HTTP transports for the Claude and OpenAI clients. Running the tests
 requires no model credentials.
 
 - [Personal assistant tests](../tests/test_personal_assistant.py) cover incoming events, worker replacement, consent and repeated submissions.
+- [Routing tests](../tests/test_routing.py) exercise primary and backup selection and recovery during research.
+- [Research tests](../tests/test_assistant_research.py) cover helper recovery and duplicate delivery.
 - Scheduling tests cover delays, duplicate submissions, and Worker restarts.
 - Recovery tests compare whole-turn retries with per-Activity retries and
   check that saved analysis and memory proposals survive provider failures.

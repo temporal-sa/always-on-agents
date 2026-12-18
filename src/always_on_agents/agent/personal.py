@@ -67,16 +67,31 @@ LIMITS = {
 FIELDS = {name: {"type": "string"} for name in LIMITS}
 FIELDS.update({name: {"type": "string", "enum": options} for name, options in CHOICES.items()})
 FIELDS["minutes"] = {"type": "integer"}
-PLAN_SCHEMA = {"type": "object", "properties": FIELDS, "required": list(FIELDS), "additionalProperties": False}
+
+# Defaults for existing agents that only return the fields they need.
+DEFAULT_PLAN = {
+    **{name: "" for name in LIMITS},
+    "attention": "notify",
+    "goal_action": "",
+    "action": "none",
+    "mode": "",
+    "minutes": 0,
+}
+
+
+def plan_schema(fields: dict) -> dict:
+    """Require every field in a full plan or a single step of a structured turn."""
+    return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+
+
+PLAN_SCHEMA = plan_schema(FIELDS)
 
 
 def validate_plan(proposal: dict) -> dict:
     """An existing agent only needs to return a reply and the actions it wants."""
     if not isinstance(proposal, dict) or set(proposal) - set(FIELDS):
         raise ValueError("Expected an assistant plan with known fields")
-    plan = {name: "" for name in LIMITS} | {name: choices[0] for name, choices in CHOICES.items()}
-    plan.update({"minutes": 0, "attention": "notify"})
-    plan.update(proposal)
+    plan = DEFAULT_PLAN | proposal
     for name, limit in LIMITS.items():
         if not isinstance(plan[name], str) or len(plan[name]) > limit:
             raise ValueError(f"Invalid {name}")

@@ -27,8 +27,16 @@ MODEL_TIMEOUT_SECONDS = 240
 TRANSIENT = {"RateLimitError", "APIStatusError", "APIConnectionError", "APITimeoutError"}
 
 
-def _failure_key(info: activity.Info, request: ModelRequest, route: ModelRoute) -> str:
+def _failure_key(info: activity.Info | None, request: ModelRequest, route: ModelRoute) -> str | None:
     """Scope a failure to this model step of this Activity, including standalone runs."""
+    if info is None or route.fallback is None:
+        return None
+    if not request.log_key.strip():
+        raise ApplicationError(
+            "A model route with a backup needs a stable log_key for each step.",
+            type="MissingModelStep",
+            non_retryable=True,
+        )
     identity = [
         info.namespace,
         info.workflow_run_id,
@@ -52,20 +60,9 @@ class ModelRouter:
             raise ApplicationError("Unknown model purpose.", type="InvalidModelPurpose", non_retryable=True)
 
         info = activity.info() if activity.in_activity() else None
-        if info and route.fallback and not request.log_key.strip():
-            raise ApplicationError(
-                "A model route with a backup needs a stable log_key for each step.",
-                type="MissingModelStep",
-                non_retryable=True,
-            )
         attempt = info.attempt if info else 1
-        target = route.primary
-        key = _failure_key(info, request, route) if info and route.fallback else None
-        # A whole-turn Activity might be repeating because a later tool failed.
-        # Only a recorded provider failure for this step makes it eligible to switch.
-        if key and route.fallback and attempt > 1:
-            if await asyncio.to_thread(self.store.model_unavailable, key, attempt - 1):
-                target = route.fallback
+        key = _failure_key(info, request, route)
+        target = await self._select_target(route, key, attempt)
 
         details = {
             "purpose": request.purpose,
@@ -85,14 +82,24 @@ class ModelRouter:
         if response.stop_reason in {"end_turn", "tool_use"}:
             # Providers can resolve aliases or use their own fallback internally.
             details["model"] = response.model or target.model
-            try:
-                await asyncio.to_thread(
-                    self.store.log_op, "model_response", request.log_key, attempt, json.dumps(details)
-                )
-            except sqlite3.Error:
-                # A missing receipt shouldn't repeat a paid model call.
-                logging.getLogger(__name__).warning("Could not record model response", exc_info=True)
+            await asyncio.to_thread(self._record_response, request.log_key, attempt, details)
         return response
+
+    async def _select_target(self, route: ModelRoute, key: str | None, attempt: int) -> ModelTarget:
+        if route.fallback is None or key is None or attempt <= 1:
+            return route.primary
+
+        # A whole-turn Activity can repeat because a later tool failed.
+        # Switch only if this model step failed on the previous attempt.
+        unavailable = await asyncio.to_thread(self.store.model_unavailable, key, attempt - 1)
+        return route.fallback if unavailable else route.primary
+
+    def _record_response(self, log_key: str, attempt: int, details: dict) -> None:
+        """A missing receipt should never repeat a paid model call."""
+        try:
+            self.store.log_op("model_response", log_key, attempt, json.dumps(details))
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning("Could not record model response", exc_info=True)
 
     async def _invoke(self, target: ModelTarget, request: ModelRequest) -> ModelResponse:
         try:

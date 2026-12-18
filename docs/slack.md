@@ -22,10 +22,10 @@ SLACK_WATCH_PHRASE=
 
 Leave `SLACK_CHANNEL_IDS` empty for DMs only. To watch specific channels, supply their IDs separated by commas, for example `C01234567,C07654321`. To reduce noise, set `SLACK_WATCH_PHRASE` to a phrase such as `decision needed`. The bridge checks for that text, ignoring case, before storing a channel post or invoking the model. Leave it empty to consider every eligible post in the selected channels. Owner DMs bypass the phrase filter. Restart the bridge after changing either setting. Messages you allow through can reach the configured model provider, the local database and Temporal. Use a dedicated test channel and synthetic data first.
 
-5. With Temporal, the worker and web app running, start one bridge from the repo root using the same data directory and Temporal connection.
+5. With Temporal, the worker and web app running, start one bridge from the repo root using the same data directory and Temporal connection. If you used the launcher, first copy the [local connection settings](../README.md#recovery-drills) into the bridge terminal. Match the launcher’s `AGENT_TEMPORAL_PORT` in `TEMPORAL_ADDRESS` and `AGENT_WEB_PORT` for review links (default `8000`).
 
 ```bash
-uv run --extra slack agent-slack --user alice
+uv run --locked --extra slack agent-slack --user alice
 ```
 
 ## Check the boundary
@@ -38,10 +38,10 @@ uv run --extra slack agent-slack --user alice
 
 [The bridge](../src/always_on_agents/slack_bot.py) saves each accepted Slack event in `slack.db` before acknowledging the Socket Mode envelope. It submits a stable workspace and event ID to the assistant and clears the queued text after acceptance. A restart between those steps can repeat the submission with the same ID. Events Slack never delivered during a disconnection require separate history reconciliation.
 
-The first connection skips existing activity. Reconnects read the local event ledger forward from a saved position, even if the backlog exceeds the 100 recent events in the browser. Resolved email and rule reviews stay local. The bridge records each send as uncertain before making the request and marks it sent after confirmation. If Slack accepts a DM and the worker loses the response, an automatic retry could post twice. Check the DM and local activity before manually following up on an unconfirmed delivery.
+The first connection skips existing activity. Reconnects read the local event ledger forward from a saved position, even if the backlog exceeds the 100 recent events in the browser. Resolved email and rule reviews stay local. The bridge records each send as uncertain before making the request and marks it sent after confirmation. If Slack accepts a DM and the bridge loses the response, an automatic retry could post twice. Check the DM and local activity before manually following up on an unconfirmed delivery.
 
 Run the adapter tests without Slack credentials or network access to Slack.
 
 ```bash
-uv run --extra slack pytest -q tests/test_slack_bot.py
+uv run --locked --extra slack pytest -q tests/test_slack_bot.py
 ```

@@ -1,27 +1,14 @@
-"""The agent loop in Workflow code: the fine-grained integration.
+"""Let Temporal record each model and tool result independently.
 
-An agent turn alternates between asking the model what to do and doing it.
-Here the loop itself is Workflow code, and every model call and every tool
-call is its own Activity, so Temporal records each result in the Workflow's
-history. If the worker dies at step five, recovery replays steps one to four
-from that history (no new model calls, no repeated tools) and carries on from
-there. The model still chooses every next step; Temporal remembers the
-choices it already made.
+The model chooses the next step inside an Activity. During replay the
+Workflow reads the recorded result and makes the same tool calls. Only
+an in-flight call whose completion was lost may have to run again.
 
-Compare the coarse integration, ``run_briefing_turn`` in
-``activities/agent.py``: one Activity wraps the whole loop, so a retry repeats
-everything inside it. That is simpler, and fine when a turn is cheap.
+Independent tools run in parallel. The caller supplies an approval gate
+for tools that need consent. Briefings supply no gate and refuse those tools.
 
-What to notice:
-
-* The model's reply is an Activity result. That is what makes the loop
-  deterministic on replay, even though the model itself is not.
-* Tools that affect other people go through an approval gate that the calling
-  Workflow supplies. The briefing Workflow supplies none, so they are refused.
-* Independent tool calls run in parallel with ``asyncio.gather``. That is safe
-  in Workflow code: Temporal's event loop schedules them deterministically.
-
-See it happen: recovery drills 2 and 3 in docs/reference.md.
+Compare this loop with run_briefing_turn in activities/agent.py using
+recovery drills 2 and 3 in docs/reference.md.
 """
 
 from __future__ import annotations

@@ -1,9 +1,9 @@
-"""The article's complete example: check hourly, report daily, alert independently.
+"""Check hourly, report daily and deliver urgent portfolio alerts independently.
 
-Code owns the process around the model. A check leases compute, restores files,
-records the model result, saves a finding, snapshots, and releases. Delivery is
-an independent child Workflow that survives completion of the check. Routine
-findings wait for the morning Schedule; provider failures repeat only delivery.
+A check leases compute, restores files, records the model result, saves a
+finding and snapshots the workspace before release. Routine findings wait
+for the morning Schedule. A separate delivery Workflow can finish an urgent
+alert after the check closes.
 """
 
 from __future__ import annotations

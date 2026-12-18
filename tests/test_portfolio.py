@@ -28,6 +28,30 @@ async def _check(client, settings, name="check-1", user="alice"):
     return await app.start_portfolio_check(client, settings, user, name)
 
 
+@pytest.mark.parametrize("submit", [app.start_portfolio_check, app.start_portfolio_summary])
+async def test_portfolio_retries_recover_only_matching_requests(client, settings, submit):
+    request_id = f"recover-{submit.__name__}"
+    first = await submit(client, settings, "alice", request_id)
+    original = (await first.describe()).run_id
+
+    # A client can lose the start response before a Worker even picks up the work.
+    retry = await submit(client, settings, "alice", request_id)
+    assert (await retry.describe()).run_id == original
+    with pytest.raises(ValueError, match="different request"):
+        await submit(client, settings, "bob", request_id)
+
+    async with running_workers(client, settings):
+        result = await first.result()
+
+    closed = await submit(client, settings, "alice", request_id)
+    assert (await closed.describe()).run_id == original
+    assert await closed.result() == result
+    with pytest.raises(ValueError, match="different request"):
+        await submit(client, settings, "bob", request_id)
+    with pytest.raises(ValueError, match="different request"):
+        await app.start_turn(client, settings, "alice", request_id)
+
+
 async def test_routine_findings_wait_for_a_report_and_files_survive(client, settings, store, workers):
     await app.ensure_pool(client, settings, FAST)
     first = await _check(client, settings)

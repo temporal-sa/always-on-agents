@@ -1,26 +1,11 @@
-"""OpenAI models, through the Responses API.
+"""Translate Claude Messages to the OpenAI Responses API and back.
 
-The rest of the app keeps the conversation in one format, Claude's Messages
-format: Workflow state stores it, and the agent loop reads ``tool_use`` blocks
-from it. This adapter translates at the edge, so nothing else changes when
-the provider does:
+A tool_use becomes a function_call. Its tool_result becomes a
+function_call_output with the same call ID. The agent can therefore
+keep the same conversation when the router changes providers.
 
-* Out: the system prompt becomes ``instructions``, tool definitions become
-  function tools, and each message becomes Responses API input items. A
-  ``tool_use`` block is a ``function_call`` and a ``tool_result`` is a
-  ``function_call_output``, matched by the same id.
-* Back: output text becomes ``text`` blocks, function calls become
-  ``tool_use`` blocks, and the status becomes a Claude-style ``stop_reason``.
-
-Two choices worth knowing:
-
-* ``store=False``. The Workflow already keeps the conversation durably, so
-  OpenAI keeps nothing, and every request carries the full history, exactly
-  as it does for Claude. Replay and retries work the same way.
-* Reasoning items come back encrypted (``reasoning.encrypted_content``) and
-  are kept in the conversation as opaque blocks, then sent back on the next
-  request. That lets the model keep its reasoning across tool calls even
-  though OpenAI stores nothing.
+Each request passes the conversation with store=False. Encrypted reasoning
+items remain opaque blocks that the adapter returns on the next tool step.
 """
 
 from __future__ import annotations

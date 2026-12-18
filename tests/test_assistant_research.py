@@ -37,6 +37,15 @@ def research_task(settings, store):
     return request
 
 
+def test_research_history_is_visible_while_the_reply_waits(store):
+    task_id = inbox.task_key("alice", "request")
+    key = f"research:{task_id}"
+    inbox.receive(store, "alice", key, "research", "Research", "A completed comparison")
+    event = inbox.view(store, "alice")["timeline"][0]
+    assert event["status"] == "queued"
+    assert event["research_workflow_id"] == f"assistant-research-{task_id}"
+
+
 async def test_research_freezes_evidence_and_retries_only_the_failed_step(
     client, settings, store, monkeypatch, research_task
 ):

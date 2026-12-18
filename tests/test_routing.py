@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -144,6 +145,23 @@ async def test_terminal_model_decisions_pass_through(store, reason):
     backup.complete.assert_not_called()
 
 
+async def test_failed_receipt_keeps_the_successful_response(store, monkeypatch):
+    model, primary, backup = router(store)
+    log_op = store.log_op
+
+    def fail_receipt(op, *args):
+        if op == "model_response":
+            raise sqlite3.OperationalError("unavailable")
+        log_op(op, *args)
+
+    monkeypatch.setattr(store, "log_op", fail_receipt)
+    response = await ActivityEnvironment().run(model.complete, REQUEST)
+    assert response.content == _text("primary").content
+    assert [row["op"] for row in store.ops()] == ["model_call"]
+    primary.complete.assert_awaited_once_with(REQUEST)
+    backup.complete.assert_not_called()
+
+
 async def test_retry_is_scoped_to_run_step_and_prior_failure(store):
     env = ActivityEnvironment()
     model, primary, backup = router(store)
@@ -204,6 +222,8 @@ async def test_research_route_and_recovery_on_real_temporal(client, settings, st
         }
         assert rows[-1]["model_route"]["purpose"] == "personal"
         key = inbox.task_key(user, "1")
+        assert rows[-1]["research_workflow_id"] == f"assistant-research-{key}"
+        assert [r["attempt"] for r in store.ops("model_call", key_prefix=f"research-{key}/draft")] == [1]
         assert [r["attempt"] for r in store.ops("model_call", key_prefix=f"research-{key}/verify")] == [1, 2]
         await assert_replays(client.get_workflow_handle(f"assistant-research-{key}"))
         await assert_replays(client.get_workflow_handle(f"assistant-{user}"))

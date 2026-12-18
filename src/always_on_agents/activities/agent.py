@@ -1,20 +1,12 @@
-"""Activities for agent turns.
+"""Two ways to run the same briefing agent.
 
-Two integration styles share these:
+* One Standalone Activity wraps the entire loop in run_briefing_turn.
+  A retry before delivery can repeat model calls. After a committed
+  delivery the Activity reads a receipt and returns the original reply.
+* In workflows/agent_loop.py each call_model and run_tool Activity has
+  its own result in Temporal history. A failed write retries separately.
 
-* Coarse: ``run_briefing_turn`` wraps a whole agent turn. It is the job the
-  scheduling helper submits as a Standalone Activity (now or after a delay).
-* Fine-grained: ``call_model`` and ``run_tool`` are single operations that a
-  Workflow strings together, so Temporal records each result separately.
-
-An Activity is where anything non-deterministic belongs: model calls, tools,
-email, the clock. Temporal retries an Activity that fails or whose worker
-dies, so each one here is written to be safe to run twice. A delivery is keyed
-by message id and a report by turn id, so a second attempt finds the first
-attempt's work instead of repeating it.
-
-The ``maybe_fail`` calls are fault points for the recovery drills. They do
-nothing unless a drill turns them on.
+The recovery drills use maybe_fail to interrupt both paths at known points.
 """
 
 from __future__ import annotations

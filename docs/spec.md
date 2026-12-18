@@ -1,6 +1,6 @@
 # One assistant that keeps working between messages
 
-## What we agreed to build
+## What the example demonstrates
 
 The user has one ongoing conversation. The assistant follows goals the user gives it and looks for useful work on its own across an inbox, a calendar, and team chat. It prepares work while the user is away, interrupts selectively, and shows what it did. The user can change standing permissions in conversation.
 
@@ -14,7 +14,21 @@ The vendor decision is one test of the assistant. A developer must be able to su
 
 ## Architecture
 
-Build on [the existing sample data](https://github.com/temporal-sa/always-on-agents/blob/main/src/always_on_agents/agent/sample_data.py) and preserve the December 17 work on reminders and delegated research.
+The [sample data](../src/always_on_agents/agent/sample_data.py) supplies events. Temporal holds the execution history, timers and queued work. The application stores inbox entries, goals, permissions and receipts in SQLite. The [Session lab](reference.md#what-wakes-a-conversation) also demonstrates reminders and delegated research with its own state.
+
+```mermaid
+flowchart TD
+    event[Owner message or app event] --> inbox[(Application inbox)]
+    inbox -->|Signal-With-Start| conversation[Temporal Workflow per owner]
+    conversation -->|Read next event| turn[Run agent in an Activity]
+    turn --> save[Check permissions and save outcome]
+    save -->|Owner requests research| helper[Child Workflow]
+    helper --> draft[Collect evidence, draft, verify]
+    draft --> archive[Lease workspace, save files, release]
+    archive -->|Return answer| inbox
+    conversation -->|No event ready| wait[Wait for signal or durable timer]
+    wait -->|Recheck current schedule| conversation
+```
 
 | Layer | What it owns | What to demonstrate |
 | --- | --- | --- |
@@ -43,5 +57,5 @@ The public product references are [OpenAI dots](https://openai.com/index/introdu
 - Stop the worker through a due time. Resume on a new worker and inspect the stored result, event ID and delivery count.
 - Revoke permission, replay an old approval, repeat a source event, and supply misleading instructions in external content. None may expand authority.
 - Keep a conversation active during delegated research. Fail a later step and verify recorded inference is reused. Inspect the saved workspace and released lease.
-- Connect a second agent in an independent project. Identify exactly what changes in the agent code and how a real event source or delivery provider fits.
-- Pair on recovery and usability, fix the findings, then repeat. Run the suite, saved histories and a browser walkthrough. Report which external integrations were exercised live.
+- [Connect an existing agent](use-a-pattern.md) in an independent project. Submit an owner message twice and check for one answer. Identify how a real event source and delivery provider would fit.
+- Run the [recovery drills](../README.md#recovery-drills), [saved histories](../tests/histories/README.md) and [browser walkthrough](../README.md#one-conversation-three-ways-to-try-it). Distinguish live integrations from tests using simulated providers.

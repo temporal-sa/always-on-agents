@@ -47,17 +47,17 @@ class Account:
         return channel
 
 
-def notification(item: dict) -> str:
+def notification(item: dict, home: str = HOME) -> str:
     """Only the assistant's final answer can cross this boundary. Keep review details local."""
     if item["status"] == "failed":
-        return f"An assistant task failed. Check activity on your computer. {HOME}"
+        return f"An assistant task failed. Check activity on your computer. {home}"
     if (item.get("card") or {}).get("status") == "pending":
-        return f"Your assistant needs a decision. Review it on your computer. {HOME}"
+        return f"Your assistant needs a decision. Review it on your computer. {home}"
     if item.get("card"):
         return ""  # A resolved review can still contain private draft text in the reply.
     if item["status"] == "done" and item["attention"] == "notify":
         reply = item["reply"].strip()
-        return reply if len(reply) <= 3800 else f"{reply[:3700]}…\nRead the full answer on your computer. {HOME}"
+        return reply if len(reply) <= 3800 else f"{reply[:3700]}…\nRead the full answer on your computer. {home}"
     return ""
 
 
@@ -65,6 +65,10 @@ class SlackBridge:
     """The SDK receives events on its own thread. The async process forwards saved work."""
 
     def __init__(self, settings: Settings, user_id: str, account: Account, dm: str):
+        port = os.getenv("AGENT_WEB_PORT", "8000")
+        if not port.isdecimal() or not 1 <= int(port) <= 65535:
+            raise ValueError("AGENT_WEB_PORT must be a local port from 1 to 65535.")
+        self.home = f"http://127.0.0.1:{int(port)}/#home"
         self.settings = settings
         self.user = user_id
         self.account = account
@@ -116,13 +120,13 @@ class SlackBridge:
         sender, channel = event.get("user"), event.get("channel")
         kind = event.get("channel_type")
         owner_dm = kind == "im" and channel == self.dm and sender == self.account.owner
-        watched = kind in ("channel", "group") and channel in self.account.channels
-        if not (owner_dm or watched) or not re.fullmatch(r"[UW][A-Z0-9]+", sender or ""):
+        if not re.fullmatch(r"[UW][A-Z0-9]+", sender or ""):
             return
         event_id, text = payload.get("event_id"), event.get("text")
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", event_id or "") or not isinstance(text, str) or not text.strip():
             return
-        if watched and not self.account.watches(channel, text):
+        watched = kind in ("channel", "group") and self.account.watches(channel, text)
+        if not (owner_dm or watched):
             return
         if len(text) > 4000:
             log.warning("Skipped oversized Slack message %s (limit 4000 characters).", event_id)
@@ -174,7 +178,7 @@ class SlackBridge:
                     continue
                 if item["status"] not in ("done", "failed"):
                     return
-                message = notification(item)
+                message = notification(item, self.home)
                 position = item["seq"]
                 db.execute("UPDATE cursor SET seq=? WHERE scope=? AND seq<?", (position, self.scope, position))
                 if not message:
@@ -212,7 +216,8 @@ async def run(user_id: str) -> None:
     from slack_sdk import WebClient
     from slack_sdk.socket_mode import SocketModeClient
 
-    from .assistant import assistant_view, submit_event
+    from . import inbox
+    from .assistant import submit_event
     from .store import AppStore
     from .worker import connect
 
@@ -225,7 +230,7 @@ async def run(user_id: str) -> None:
     client = await connect()
     bridge = SlackBridge(settings, user_id, account, dm)
     store = await asyncio.to_thread(AppStore, settings.data_dir)
-    initial = await asyncio.to_thread(assistant_view, settings, user_id)
+    initial = await asyncio.to_thread(inbox.view, store, user_id)
     await asyncio.to_thread(bridge.initialize, initial["timeline"])
     with closing(SocketModeClient(app_token=os.environ["SLACK_APP_TOKEN"], web_client=web, concurrency=1)) as socket:
         socket.socket_mode_request_listeners.append(bridge.receive)

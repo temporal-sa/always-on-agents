@@ -1,22 +1,12 @@
-"""Submit work the same way, now or later.
+"""Schedule one-off and recurring work for the Session lab and CLI.
 
-``schedule_briefing`` is the helper from the article. The application submits
-the job, its arguments, and a start delay; Temporal retains it durably through
-the wait, even if the submitting process exits, and then dispatches it to a
-worker. A delay of zero makes it available immediately, so the inbox handler
-and the agent's timer tool share one submission path and the application needs
-no timer table or due-work poller.
+For a single briefing or reminder, submit a Standalone Activity. A zero
+delay makes it available immediately. Temporal keeps delayed work until
+it is due and a worker can pick it up. Try recovery drill 1 in docs/reference.md.
 
-For recurring work, a Temporal Schedule starts a Workflow on a calendar. The
-assistant manages the user's weekly briefing Schedule from chat.
-
-Which to use: a Standalone Activity for one job at one time (a briefing
-"in an hour", a reminder), and a Schedule for "every Monday at 8". Both
-replace things an application would otherwise build itself: a table of due
-jobs, a poller, and the recovery logic for when the poller was down.
-
-See it happen: recovery drill 1 in docs/reference.md (the worker is stopped through
-the due time, and the job still runs once).
+For recurring work, a Temporal Schedule starts a Workflow per occurrence.
+The personal assistant handles its editable goals in workflows/assistant.py,
+where it rereads the current due time after each wake-up.
 """
 
 from __future__ import annotations

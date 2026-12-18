@@ -1,48 +1,24 @@
-"""One Workflow coordinates a whole session across turns, approvals, and clients.
+"""One Workflow per conversation in Session lab.
 
-A simplified version of the patterns in Temporal Agent Kit (experimental:
-https://github.com/temporal-community/temporal-agent-kit):
+The send_message Update accepts a message that starts a turn, joins the
+active turn or waits in the queue. A client can reconnect with events_since
+and its last event offset. Try recovery drill 5 in docs/reference.md.
 
-* Accepting a message is separate from finishing the work it asks for. The
-  ``send_message`` Update returns as soon as the message is accepted, saying
-  whether it started a turn, joined the running turn, or was queued.
-* Approval is separate from the action's result. When the agent wants to run a
-  tool that affects other people, the session records a pending approval for
-  that exact action and those exact parameters, then waits, with a deadline.
-  The pending approval survives the client disconnecting and the worker
-  restarting. If the deadline passes, the approval expires and cleanup runs.
-* Clients follow the session by reading its event log from an offset
-  (``events_since``). Disconnecting stops nothing; reconnecting resumes from
-  the last event the client saw.
+During a turn, a tool may need permission. The Workflow records the exact
+parameters and deadline, then waits for approval. A worker restart preserves
+that decision point. An expired request triggers cleanup.
 
-And the session is wired to the rest of the system:
+A reminder runs as a delayed Standalone Activity. It signals the session
+or delivers to the outbox if the session has closed. A research job signals
+its ID so its answer can wait behind a pending approval. Only messages from
+the user become memory sources.
 
-* The agent can wake itself up. Its ``set_timer`` tool submits a delayed job
-  through the same scheduling path as briefings (a Standalone Activity with a
-  start delay). When the job runs, it signals this session, which runs a turn
-  with the agent's note. The session stays open while timers are pending; if
-  it has ended anyway, the note goes to the user's outbox.
-* A research job signals its ID back to this session. The answer waits its
-  turn behind any open approval. Only user messages become memory sources.
-* What the user says is source material for memory: each message is recorded
-  and the user's consolidation Workflow is notified.
+The Workflow initializes state before handlers can run, validates Updates
+before accepting them and carries a bounded snapshot through Continue-As-New.
+The design adapts patterns from the experimental Temporal Agent Kit
+(https://github.com/temporal-community/temporal-agent-kit).
 
-Why a Workflow and not a chat server's memory: the session outlives any one
-process. A browser can close, the worker can restart, and an approval can sit
-pending for minutes; the session's state lives in Temporal, so all of that
-just resumes.
-
-What to notice:
-
-* Updates have validators. A rejected message or approval never enters the
-  Workflow's history, so a bad request leaves no trace to replay.
-* ``@workflow.init`` builds the state before any handler runs, so a message
-  that arrives together with the start is handled correctly.
-* Long sessions call Continue-As-New and carry a snapshot forward
-  (``_snapshot``), so no single run's history grows without bound.
-
-See it happen: recovery drill 5 in docs/reference.md, or chat in the web UI while
-restarting the worker.
+For the always-on conversation per owner, start with assistant.py.
 """
 
 from __future__ import annotations

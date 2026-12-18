@@ -1,18 +1,12 @@
-"""A briefing turn as a Workflow, and a Workflow that implements a tool.
+"""The weekly Schedule and the CLI both start BriefingTurnWorkflow.
 
-``BriefingTurnWorkflow`` is what the weekly Schedule starts and what
-``agent turn`` runs: the fine-grained agent loop, then delivery as a separate
-Activity. Keeping delivery separate matters. If the email service is down,
-only delivery retries, on its own policy, and the finished briefing is never
-generated again.
+Delivery retries independently after the agent loop finishes. A temporary
+delivery outage therefore costs no additional model calls.
 
-``ResearchWorkflow`` shows a third way to run a slow tool. Instead of one
-long Activity, the tool starts a Workflow and returns its ID at once. A
-briefing collects the result in the same turn. An open chat gets a signal
-when the job finishes, so other turns can run in the meantime.
-
-See it happen: ask the assistant a question that needs research, then open
-the ``research-...`` Workflow in the Temporal UI.
+The start_research tool returns a ResearchWorkflow ID. A briefing can
+collect the result in the same turn. Session lab can keep chatting until
+the job signals completion. The personal assistant uses its own helper
+in assistant_research.py to draft, verify and archive an answer.
 """
 
 from __future__ import annotations

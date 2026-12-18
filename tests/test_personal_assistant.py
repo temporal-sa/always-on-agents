@@ -134,9 +134,12 @@ def test_authority_comes_from_the_owner_and_is_rechecked(store):
     ):
         assert apply(str(idx), source, "send", text)["status"] == "pending"
     draft = apply("draft", "user", "draft")
-    assert confirm("revoke", apply("revoke", "user", "rule", mode="block")) == "approved"
-    with pytest.raises(ValueError, match="no longer pending"):
-        confirm("draft", draft)
+    block = apply("revoke", "user", "rule", mode="block")
+    later_draft = apply("while-reviewing", "user", "draft")
+    assert confirm("revoke", block) == "approved"
+    for key, proposal in [("draft", draft), ("while-reviewing", later_draft)]:
+        with pytest.raises(ValueError, match="no longer pending"):
+            confirm(key, proposal)
     assert apply("denied", "user", "send")["status"] == "blocked"
     assert not store.outbox("owner")
 

@@ -1,33 +1,17 @@
-"""Workspace management between turns.
+"""A pool keeps compute ready. A lease owns the files for one workspace.
 
-``WorkspacePoolWorkflow`` is a long-lived controller for a hot pool of sandbox
-VMs: it keeps some ready, hands them out on claim, health-checks them, reclaims
-VMs whose owner is gone, destroys VMs it never recorded, and rate-limits
-creation. It carries its state into fresh runs with Continue-As-New.
+WorkspacePoolWorkflow reconciles capacity and health on each tick or
+wake-up. It rate-limits creation and reclaims abandoned VMs. A short
+Update grants a claim or asks the caller's Activity to retry later.
+The pool carries its state across Continue-As-New.
 
-``WorkspaceLeaseWorkflow`` holds one workspace's VM. Its lifetime is separate
-from the agent's: it restores saved files when work arrives, waits while the
-agent works, and when the workspace goes idle it saves the files, records
-that, and only then releases the VM. If a worker fails after the save is
-recorded, recovery continues with the release.
+WorkspaceLeaseWorkflow restores files before accepting edits. On idle
+or finish it drains accepted writes, snapshots the files and releases
+the VM. A restart after Temporal records the snapshot resumes at release.
 
-Temporal coordinates; the application still calls the compute and storage
-APIs, and a waiting Workflow does not itself suspend a VM or stop its charges.
-
-Why the split: an agent's sandbox is expensive to keep and slow to create.
-The pool trades a few idle VMs for instant starts. The lease makes sure that
-giving a VM back never loses work: the save is a recorded step, so a crash
-between "saved" and "released" resumes at the release, not before the save.
-
-What to notice:
-
-* The pool is a control loop: reconcile, then sleep until a tick or a wake-up
-  from a handler. Every provider call in it is an Activity with retries.
-* A claim is a short Update. The caller's Activity retries when a VM is unavailable.
-* Orphan cleanup covers both directions: VMs claimed by a lease that no longer
-  runs, and VMs the provider has that the pool never recorded.
-
-See it happen: recovery drill 6 in docs/reference.md, or the Workspace page in the web UI.
+The local provider in store.py uses folders for VMs. A real provider
+would charge for allocated resources even while a Workflow waits.
+Try recovery drill 6 in docs/reference.md.
 """
 
 from __future__ import annotations

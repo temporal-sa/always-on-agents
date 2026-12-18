@@ -11,7 +11,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, StrictBool
 
 from .. import inbox
-from ..assistant import assistant_view, submit_event, wake
+from ..assistant import submit_event, wake
 
 
 class Event(BaseModel):
@@ -33,7 +33,7 @@ class Review(BaseModel):
     approve: StrictBool
 
 
-def register(api, client, settings, store, check_id):
+def register_personal_routes(api, client, settings, store, check_id):
     @api.get("/guide/slack", response_class=PlainTextResponse)
     def slack_guide():
         path = Path(__file__).resolve().parents[3] / "docs" / "slack.md"
@@ -43,7 +43,7 @@ def register(api, client, settings, store, check_id):
 
     @api.get("/api/assistant/{user}")
     def home(user: str):
-        return assistant_view(settings, check_id(user))
+        return inbox.view(store, check_id(user))
 
     @api.post("/api/assistant/{user}/events")
     async def accept(user: str, event: Event):

@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import re
+from typing import TYPE_CHECKING
 
 from temporalio.client import Client
 
 from .config import Settings
 from .store import AppStore
 
+if TYPE_CHECKING:
+    from temporalio.worker import Worker
+
+    from .agent.personal import RunTurn
+
 
 async def wake(client: Client, settings: Settings, user_id: str) -> None:
+    """Signal the owner’s Workflow, starting it atomically on the first event."""
     from .workflows.assistant import AssistantWorkflow
 
     await client.start_workflow(
@@ -58,7 +65,7 @@ def assistant_view(settings: Settings, user_id: str) -> dict:
     return view(AppStore(settings.data_dir), user_id)
 
 
-def assistant_worker(client: Client, settings: Settings, run_turn):
+def assistant_worker(client: Client, settings: Settings, run_turn: RunTurn) -> Worker:
     """Wrap an existing async turn without starting the demo's other workers.
 
     Use a dedicated interactive queue. The optional research helper requires

@@ -146,6 +146,20 @@ def test_first_link_skips_history_and_delivery_waits_for_completion(bridge):
     )
 
 
+def test_review_link_follows_the_local_web_port_only(settings, monkeypatch):
+    monkeypatch.setenv("AGENT_WEB_PORT", "8017")
+    account = Account("T1", "U1", frozenset())
+    adapter = SlackBridge(settings, "alice", account, "D1")
+    adapter.initialize([])
+    web = Mock()
+    adapter.deliver_next(web, [item(1, card={"status": "pending"})])
+    assert web.chat_postMessage.call_args.kwargs["text"].endswith("http://127.0.0.1:8017/#home")
+
+    monkeypatch.setenv("AGENT_WEB_PORT", "8000@example.com")
+    with pytest.raises(ValueError, match="AGENT_WEB_PORT"):
+        SlackBridge(settings, "alice", account, "D1")
+
+
 def test_review_never_includes_draft_or_channel_context():
     review = item(1, attention="quiet", card={"status": "pending", "draft": "secret"})
     message = notification(review)

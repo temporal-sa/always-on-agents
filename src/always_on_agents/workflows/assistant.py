@@ -10,7 +10,7 @@ from temporalio.exceptions import ActivityError, WorkflowAlreadyStartedError
 
 with workflow.unsafe.imports_passed_through():
     from ..activities.assistant import AssistantActivities
-    from ..inbox import task_key
+    from ..inbox import research_workflow_id, task_key
     from .assistant_research import AssistantResearchWorkflow
 
 TURN_RETRY = RetryPolicy(maximum_attempts=3)
@@ -54,7 +54,7 @@ class AssistantWorkflow:
                 # Every receipt is already durable, even if a signal raced this rollover.
                 workflow.continue_as_new(args=[user, background, pool_id])
 
-    async def _turn(self, user, item, background, pool_id):
+    async def _turn(self, user: str, item: dict, background: str, pool_id: str) -> None:
         key = item["id"]
         try:
             plan = await workflow.execute_activity_method(
@@ -65,35 +65,38 @@ class AssistantWorkflow:
                 retry_policy=TURN_RETRY,
                 summary="Let the existing agent decide what to do",
             )
-            await self._save(user, key, plan, False)
+            await self._save(user, key, plan, failed=False)
             if plan["research"] and item["source"] == "user":
-                task_id = task_key(user, key)
-                try:
-                    # Wait for the start, not the answer. The helper writes its own inbox event.
-                    await workflow.start_child_workflow(
-                        AssistantResearchWorkflow.run,
-                        {
-                            "user_id": user,
-                            "task_id": task_id,
-                            "question": plan["research"],
-                            "pool_workflow_id": pool_id,
-                            "parent_id": workflow.info().workflow_id,
-                            "event_id": key,
-                        },
-                        id="assistant-research-" + task_id,
-                        task_queue=background,
-                        parent_close_policy=workflow.ParentClosePolicy.ABANDON,
-                        id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
-                    )
-                except WorkflowAlreadyStartedError:
-                    pass
+                await self._start_research(user, key, plan["research"], background, pool_id)
         except ActivityError as err:
             failure = {"reply": "I couldn’t finish this request. You can try again.", "attention": "notify"}
             if getattr(err.cause, "type", None) == "InvalidGoal":
                 failure["reply"] = str(err.cause)
-            await self._save(user, key, failure, True)
+            await self._save(user, key, failure, failed=True)
 
-    async def _save(self, user, key, plan, failed):
+    async def _start_research(self, user: str, key: str, question: str, background: str, pool_id: str) -> None:
+        """Wait for the start. The helper survives Continue-As-New and queues its own answer."""
+        task_id = task_key(user, key)
+        try:
+            await workflow.start_child_workflow(
+                AssistantResearchWorkflow.run,
+                {
+                    "user_id": user,
+                    "task_id": task_id,
+                    "question": question,
+                    "pool_workflow_id": pool_id,
+                    "parent_id": workflow.info().workflow_id,
+                    "event_id": key,
+                },
+                id=research_workflow_id(task_id),
+                task_queue=background,
+                parent_close_policy=workflow.ParentClosePolicy.ABANDON,
+                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+            )
+        except WorkflowAlreadyStartedError:
+            pass  # The same event already started this task.
+
+    async def _save(self, user: str, key: str, plan: dict, *, failed: bool) -> None:
         await workflow.execute_activity_method(
             AssistantActivities.save_assistant_turn,
             args=[user, key, plan, failed],

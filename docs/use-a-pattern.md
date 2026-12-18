@@ -4,56 +4,90 @@ Start with one question your agent already answers. Submit it while the worker i
 
 The [two adapters](../examples/connect_agent.py) accept an async function or an existing Temporal Workflow. Both start with owner questions only. The examples assume read-only tools and a text answer. If your agent performs writes, move those behind an authorization check and make retries safe before connecting real sources.
 
-## 1. Keep your existing loop
+| Your starting point | What to copy | What a retry repeats |
+| --- | --- | --- |
+| An async function that returns text | [Wrap the function](#1-keep-your-existing-loop) | The call can run again if its Activity fails. |
+| An agent already running as a Temporal Workflow | [Rejoin its execution](#2-connect-an-agent-that-already-runs-on-temporal) | The adapter looks up the same execution by ID. |
+| A costly investigation or tool loop | [Record expensive steps](#choose-what-a-retry-repeats) | Temporal can reuse results it has recorded. |
 
-Run these checks from the sample checkout. They use a real local Temporal server and require no provider keys.
+## Set up the integration
+
+Run the adapter checks from this checkout. They use a local Temporal server and require no provider keys.
 
 ```bash
 uv run --locked pytest -q tests/test_personal_assistant.py -k 'external_agent_adapter or read_only_example'
 ```
 
-In your Python 3.12+ project, run `uv add /path/to/always-on-agents` with the path to this checkout. Copy [connect_agent.py](../examples/connect_agent.py) beside your worker's entry point. Your existing `async def ask(prompt: str) -> str` keeps its SDK, model and tool loop. Before starting either process, export `AGENT_DATA_DIR` with the same absolute path in both shells. The snippet reads the environment at import time.
+From your own Python 3.12+ project, replace the path in the first line. Run the commands from the directory that holds your worker entry point.
+
+```bash
+sample=/absolute/path/to/always-on-agents
+uv add "$sample"
+cp -n "$sample/examples/connect_agent.py" .
+export AGENT_DATA_DIR="$PWD/.assistant-data"
+export AGENT_INTERACTIVE_QUEUE=my-assistant
+```
+
+Use the same absolute `AGENT_DATA_DIR`, queue and Temporal namespace in every process. The worker and client read the environment when you build `Settings`. Supply these variables in each shell before starting Python. Exclude the data directory from version control. Use a fresh owner ID when switching queues because the Workflow ID, `assistant-{owner_id}`, stays the same.
+
+## 1. Keep your existing loop
+
+Your `async def ask(prompt: str) -> str` keeps its model, tools and SDK. Pass it to this entry point. The compact worker registers only the personal assistant Workflow and its turn Activities.
 
 ```python
-from dataclasses import replace
-
-from always_on_agents.assistant import assistant_view, assistant_worker, submit_event
+from always_on_agents.assistant import assistant_worker
 from always_on_agents.config import Settings
 from always_on_agents.worker import connect
 from connect_agent import wrap_agent
 
-settings = replace(Settings.from_env(), interactive_queue="my-assistant")
-
 async def serve(ask):
     client = await connect()
-    await assistant_worker(client, settings, wrap_agent(ask)).run()
-
-async def accept_question(client, owner_id, message_id, text):
-    return await submit_event(
-        client, settings, owner_id,
-        event_id=f"app:{message_id}", source="user", sender=owner_id, text=text,
-    )
+    await assistant_worker(client, Settings.from_env(), wrap_agent(ask)).run()
 ```
 
-Call `await serve(ask)` in the worker process. From the authenticated request handler, call `await accept_question(client, "alex", "q-42", "What overlaps my flight?")`. Retry that same call to exercise deduplication. The first return value is `True`, the duplicate is `False`. Both wake the conversation. Acceptance means the event is queued. Read the latest result in a synchronous handler with `assistant_view(settings, "alex")["timeline"]` from [assistant.py](../src/always_on_agents/assistant.py). In an async handler, offload that SQLite read with `asyncio.to_thread`.
-
-Use a stable Temporal namespace and the same absolute data directory in all processes. Use a fresh user ID when changing which queue owns a conversation. The Workflow ID is `assistant-{owner_id}`, independent of the queue. The compact worker only registers the conversation. To use the sample UI with this worker, set `AGENT_INTERACTIVE_QUEUE=my-assistant` in the web process. Keep the same absolute `AGENT_DATA_DIR` when starting `agent-web`. Skip the other examples unless you also run their workers.
+Call `await serve(ask)` in the worker process. Use the [same request handler](#submit-an-owner-message) for either adapter.
 
 ## 2. Connect an agent that already runs on Temporal
 
-Keep its existing Worker, task queue and data converter. Pass its typed entry point to [wrap_workflow](../examples/connect_agent.py). For a Workflow named `AgentWorkflow`, use this worker setup.
+Keep your agent’s existing Worker and data converter. Here `agent_client` is its configured Temporal client, `run` is the typed Workflow entry point such as `AgentWorkflow.run`, and `task_queue` is that agent’s queue. The assistant listens on the dedicated queue from setup.
 
 ```python
+from always_on_agents.assistant import assistant_worker
+from always_on_agents.config import Settings
+from always_on_agents.worker import connect
 from connect_agent import wrap_workflow
 
-async def serve_existing(client, agent_client, AgentWorkflow):
-    turn = wrap_workflow(agent_client, AgentWorkflow.run, "weather")
-    await assistant_worker(client, settings, turn).run()
+async def serve_existing(agent_client, run, task_queue):
+    client = await connect()
+    turn = wrap_workflow(agent_client, run, task_queue)
+    await assistant_worker(client, Settings.from_env(), turn).run()
 ```
 
-The adapter derives the existing Workflow's ID from the owner and event ID. If a retry finds that execution, it waits for the same result. Keep execution retention long enough to cover retries. A new submission needs its own event ID. This adapter waits for short tasks. If the agent can run longer than the five-minute Activity attempt or must leave chat available, use the helper pattern below.
+The adapter derives the agent’s Workflow ID from the owner and event ID. An Activity retry can rejoin the same execution while Temporal retains its history. Each new request needs its own ID. The assistant waits for the answer. For work longer than the five-minute Activity attempt, or to keep chat available during research, use the [helper pattern](#choose-what-a-retry-repeats).
 
-In an independent weather-agent project we installed the wheel, copied this adapter and kept the agent loop and weather tool intact. The test copy needed one SDK compatibility change in a dynamic Activity, importing `Sequence` from `collections.abc`. Three submissions and a lost save acknowledgement produced one answer, two model calls and one tool execution. The model and weather HTTP responses were simulated.
+## Submit an owner message
+
+Start the client once with `client = await connect()`. In an authenticated request handler, look up the owner on the server and supply a stable message ID.
+
+```python
+import asyncio
+
+from always_on_agents.assistant import assistant_view, submit_event
+from always_on_agents.config import Settings
+from always_on_agents.worker import connect
+
+async def accept_question(client, owner_id, message_id, text):
+    return await submit_event(
+        client, Settings.from_env(), owner_id, event_id=f"app:{message_id}",
+        source="user", sender=owner_id, text=text,
+    )
+
+async def timeline(owner_id):
+    view = await asyncio.to_thread(assistant_view, Settings.from_env(), owner_id)
+    return view["timeline"]
+```
+
+Try `await accept_question(client, "alex", "q-42", "What overlaps my flight?")` twice. The first call returns `True`, the duplicate `False`. Both wake the same Workflow. Acceptance means the event is queued. After processing, `await timeline("alex")` should show one completed answer for `app:q-42`. To inspect it in the sample UI, run `uv run agent-web` with the same environment and select `alex`. The separate labs need their own workers.
 
 ## 3. Let the assistant act between messages
 
@@ -71,7 +105,7 @@ Return a dictionary. Only `reply` is required for a plain answer. Add fields for
 
 The [save step](../src/always_on_agents/inbox.py) checks source, current permissions and goal identity. The browser confirms the exact recipient and scope. A draft or rule review expires after 24 hours. A confirmed allow rule only skips the click for a direct command such as “Send the draft to jo@example.com” with exactly one pending owner-requested draft for that address. The application uses its saved text. Ambiguous requests require review. Blocking an address invalidates older pending drafts.
 
-For delegated research, use [build_workers](../src/always_on_agents/worker.py) with `run_turn=your_callback`, a configured model, an executor and `settings.all_queues`. The callback must also render events with `source="research"`. Start the helper only from an owner request. Its result comes back as a separate event. The compact worker alone has no research or workspace worker.
+For delegated research, call `await verify_model_access(settings)` at startup and use [build_workers](../src/always_on_agents/worker.py) with `run_turn=your_callback`, a configured model, an executor and `settings.all_queues`. The callback must also render events with `source="research"`. Start the helper only from an owner request. Its result comes back as a separate event. The compact worker alone has no research or workspace worker.
 
 ## Route calls from your agent
 
@@ -134,10 +168,13 @@ For a new expensive tool, follow [the helper Workflow](../src/always_on_agents/w
 ```python
 from hashlib import sha256
 
+from always_on_agents.assistant import submit_event
+from always_on_agents.config import Settings
+
 async def calendar_changed(client, owner, calendar_id, event_id, revision, summary):
     identity = repr((calendar_id, event_id, revision)).encode()
     return await submit_event(
-        client, settings, owner,
+        client, Settings.from_env(), owner,
         event_id="cal:" + sha256(identity).hexdigest(),
         source="calendar", sender="Calendar", text=summary,
     )

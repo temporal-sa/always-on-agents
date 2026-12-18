@@ -2,19 +2,36 @@
 
 A Temporal reference implementation (Python 3.12, `temporalio` 1.36.1) of a
 personal assistant with portfolio and briefing examples. Claude is the default.
-The worker can route individual tasks to Claude, Bedrock, OpenAI or local Ollama. `docs/reference.md` maps each article
-section to the code. This file lists the rules an edit must keep.
+The worker routes tasks to Claude, Bedrock, OpenAI or local Ollama.
+[Start here](README.md#what-wakes-a-conversation) for the three layers and
+[see the reference](docs/reference.md#article-to-code) for the separate labs.
+
+## Review a change
+
+Trace one event through automations, the agent and compute first. Then review
+each changed file from these three perspectives. Record a score out of ten,
+one concrete finding and the evidence for it. Repeat after integration.
+
+| Reviewer | What to check |
+| --- | --- |
+| Maintainer grading simplicity | Can you follow the first turn from intake to receipt and identify the one function to replace with an existing agent? Look for duplicated policy or provider logic. |
+| Temporal engineer grading technical depth | Stop a worker or fail a step. Use history and receipts to show which work repeats, which result survives and who can authorize a side effect. Replay the saved histories. |
+| First-time OSS user grading ease of use | Start in a clean checkout. Run the recovery test without credentials, launch the assistant with a real model and try the adapter guide. Record every missing step. |
 
 ## Check every change
 
 ```bash
-uv run pytest -q
-uvx ruff@0.14.5 format src tests && uvx ruff@0.14.5 check src tests
-node --check src/always_on_agents/web/static/app.js
-node --check src/always_on_agents/web/static/home.js
+uv run --locked --extra slack pytest -q
+uvx ruff@0.14.5 format --check src tests examples
+uvx ruff@0.14.5 check src tests examples
+(
+  for file in src/always_on_agents/web/static/*.js; do
+    node --check "$file" || exit 1
+  done
+)
 ```
 
-- **pytest** starts a local Temporal dev server. The full suite takes about two minutes.
+- **pytest** starts its own Temporal dev server. The full suite takes a few minutes. Run the [quickstart](README.md#quickstart) for a single recovery check.
 - **Tests never call a model:** they inject `tests/fake_model.py`, and the
   client tests use mock HTTP transports, so no API key is needed.
 - **Replay check:** a test that ends with `assert_replays(handle)` replays the
@@ -31,9 +48,9 @@ node --check src/always_on_agents/web/static/home.js
   - Never add scripted responses or a mock model path under `src/`. Ollama uses installed model weights.
   - Check every selected primary and backup before polling. Keep provider selection inside Activities.
   - Give each model step a stable, distinct `log_key` to scope fallback to the failed call.
-  - The only test double is `tests/fake_model.py`, passed in through `build_workers(model=...)`.
+  - Keep model doubles in tests. Integration tests pass `tests/fake_model.py` through `build_workers(model=...)`.
 - **The conversation format is Claude Messages everywhere**: Workflow state, `ModelRequest`, `ModelResponse`.
-  - Provider differences stay inside the model clients (`llm.py`, `llm_openai.py`, `llm_ollama.py`).
+  - The [router](src/always_on_agents/routing.py) selects a client. Provider differences stay in `llm.py`, `llm_openai.py` and `llm_ollama.py`.
   - A new provider is a new client with `complete(ModelRequest) -> ModelResponse` that translates at the edge.
   - Never put provider-specific branches in Workflows or the agent loop.
 - **Never read, print or commit `.env`.** It holds the API key.

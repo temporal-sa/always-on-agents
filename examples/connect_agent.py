@@ -1,4 +1,9 @@
-"""Two ways to connect a read-only agent. Copy the function that fits your application."""
+"""Bridge an existing read-only agent to the personal assistant's turn Activity.
+
+Copy this file beside your worker. Choose wrap_agent for an async function
+or wrap_workflow for a Temporal Workflow. Both accept only owner questions
+and expect a text answer. See docs/use-a-pattern.md for worker setup.
+"""
 
 from collections.abc import Awaitable, Callable
 
@@ -10,7 +15,7 @@ from always_on_agents.agent.personal import RunTurn
 
 
 def wrap_agent(ask: Callable[[str], Awaitable[str]]) -> RunTurn:
-    """The existing agent accepts a question and returns a string."""
+    """A failed Activity can repeat the call, so keep writes outside ask."""
 
     async def run_turn(context: dict) -> dict:
         event = context["event"]
@@ -23,7 +28,7 @@ def wrap_agent(ask: Callable[[str], Awaitable[str]]) -> RunTurn:
 
 
 def wrap_workflow(client: Client, run, task_queue: str) -> RunTurn:
-    """An existing Temporal Workflow already runs the agent's model and tools."""
+    """The existing Workflow owns model and tool retries. Rejoin it by turn ID."""
 
     async def run_turn(context: dict) -> dict:
         event = context["event"]

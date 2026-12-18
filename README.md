@@ -1,64 +1,68 @@
 # An always-on personal agent with Temporal
 
-Maya needs a vendor recommendation. The cheaper bid leaves Saturday uncovered. Team chat says the cutover has to happen on Saturday. Then a revised quote arrives and the meeting moves up.
+Give an existing agent a durable inbox. Each owner has one Temporal Workflow that wakes for a message, a deadline or a research result. Close the browser and the assistant keeps working. Restart a worker and it picks up pending work.
 
-Close the tab. When you come back, the same conversation should tell you what changed, which bid now fits, and what needs your approval. A routine update about team photos belongs in **Activity**.
-
-[Run a recovery test](#quickstart) · [Try the assistant](#try-the-assistant) · [Bring your agent](docs/use-a-pattern.md) · [Route models](#route-models-by-task) · [Connect Slack](docs/slack.md) · [Design and scope](docs/spec.md)
-
-![A revised quote changes the recommendation. The meeting moves earlier and the team update stays in Activity.](docs/images/conversation.png)
-
-*Browser walkthrough with synthetic events and the test model. [See the initial screen](docs/images/assistant.png).*
+[Run a recovery test](#quickstart) · [Try the assistant](#try-the-assistant) · [Read the architecture](#what-wakes-a-conversation) · [Bring your agent](docs/use-a-pattern.md) · [Route models](#route-models-by-task) · [Connect Slack](docs/slack.md)
 
 ## Quickstart
 
-From this checkout, use Python 3.12 or later and [uv](https://docs.astral.sh/uv/). Run this first. It needs no model key.
+From the repository root, use Python 3.12 or later and [uv](https://docs.astral.sh/uv/). Run this check without a model key.
 
 ```bash
 uv run --locked pytest -q -s tests/test_personal_assistant.py::test_while_away
 ```
 
-The test starts a local Temporal server, stops the workers, submits a calendar change twice and adds a routine chat message. Replacement workers process two new events. The test drops a save acknowledgement, approves the same draft twice, checks for one local delivery and replays the Workflow history. Only the model is a test double. Install the [Temporal CLI](https://docs.temporal.io/cli) if the SDK cannot download the dev server.
+The [test](tests/test_personal_assistant.py) starts an isolated Temporal server and stops the workers. Three incoming events produce two new inbox entries because the calendar change arrived twice. A replacement worker surfaces the change and keeps a routine update quiet. Two approvals of the same draft produce **one local message**. The test finishes by replaying the Workflow history.
+
+The test supplies the model responses. If the SDK cannot download the dev server, install the [Temporal CLI](https://docs.temporal.io/cli) and retry.
 
 ## Try the assistant
 
-The interactive app calls a real model. Use synthetic inputs. Model calls can incur charges, and Temporal records Activity inputs and outputs. Email goes to a local outbox. The optional Slack bridge sends real DMs when configured.
+Install the Temporal CLI. Pick one model provider in a local `.env` next to this README, using [.env.example](.env.example) as a template. Shell variables take precedence.
 
-1. Install the Temporal CLI and run `uv sync --locked` in this checkout.
-2. Give the worker access to a model. For Claude, set `ANTHROPIC_API_KEY` or use `ant auth login`. For OpenAI, set `AGENT_MODEL_PROVIDER=openai` and `OPENAI_API_KEY`. The worker checks access on startup. See [model settings, local Ollama and Bedrock](docs/reference.md#model-providers) for alternatives and model ID overrides.
-3. Run one command per terminal from the same directory. Keep the local database and Temporal history together across restarts.
-
-```bash
-# Terminal 1
-mkdir -p .data
-temporal server start-dev --db-filename .data/temporal.db
-```
+| Provider | What to set |
+| --- | --- |
+| Claude (default) | Set `ANTHROPIC_API_KEY` or sign in with `ant auth login`. |
+| OpenAI | Set `AGENT_MODEL_PROVIDER=openai` and `OPENAI_API_KEY`. |
+| Ollama | Start Ollama. Set `AGENT_MODEL_PROVIDER=ollama` and `AGENT_OLLAMA_MODEL` to an installed model from `ollama list` that supports structured output. |
+| Amazon Bedrock | Set `AGENT_MODEL_PROVIDER=bedrock` and [configure AWS credentials](docs/reference.md#model-providers). Add `--extra bedrock` to the launch command. |
 
 ```bash
-# Terminal 2
-uv run agent-worker
+bash scripts/run-local.sh
 ```
 
-```bash
-# Terminal 3
-uv run agent-web
-```
+The [launcher](scripts/run-local.sh) starts a local Temporal server, worker and web app. When you see `worker polling` and `Uvicorn running`, open [the assistant](http://127.0.0.1:8000/) and [Temporal UI](http://127.0.0.1:8233/). Press Ctrl-C to stop the processes. The next run reuses the data in `.data/`.
+The launcher always uses a local Temporal server and the `default` namespace. To override the data directory or ports, export `AGENT_DATA_DIR`, `AGENT_WEB_PORT`, `AGENT_TEMPORAL_PORT` or `AGENT_TEMPORAL_UI_PORT` in your shell before launching. For [Temporal Cloud](docs/reference.md#temporal-cloud), run the worker and web app separately.
 
-Open [the assistant](http://127.0.0.1:8000/). The user selector has no sign-in. Keep the app on localhost.
+**Use synthetic inputs.** The web app has no sign-in. Keep it on localhost. Real models receive the inputs and can incur charges. Temporal records Activity inputs and outputs. Email stays in a local outbox. The optional [Slack bridge](docs/slack.md) sends real DMs.
 
 ### One conversation, three ways to try it
 
-1. **See what it notices.** Choose **Connect sample apps** → **Start morning briefing**. The first review starts immediately. Open **Connected samples** to read the original evidence. Under **Sample events**, send the revised quote from Inbox, the moved meeting from Calendar and the routine update from Chat. Close the page and come back. A good answer explains why Juniper at $40,000 with weekend coverage changes the decision. Expand an Activity entry to compare the input with the answer. Model responses can vary.
-2. **Give it a goal.** Say “Keep the vendor decision on track. Check back in one minute.” Verify the time in **Goals**. Ask “Compare the two bids in the background and cite the evidence.” While the helper works, ask “What time is the decision due?” Both answers return here. Try a flight change or write a custom event to start a different task.
-3. **Change its authority.** Ask “Always allow email to maya@example.com” and confirm the exact rule. Ask for a draft, then say “Send the draft to maya@example.com”. With one eligible draft, the assistant can put the saved text in **Local outbox**. Check the receipt. Change the rule to “Always block email to maya@example.com” and confirm it. Incoming mail and channel posts can never authorize delivery.
+1. **See what changes the decision.** Choose **Connect sample apps** → **Start morning briefing**. Procurement needs a vendor for Saturday. Northstar includes weekend support at $42,000. Juniper initially offers weekdays only. From **Sample events**, send the revised quote from Inbox, the earlier meeting from Calendar and the team photos from Chat. Close the tab and come back. Look for Juniper’s new $40,000 weekend offer and the earlier deadline. The routine photo update belongs in **Activity**. Expand any entry to compare its source and reply.
+2. **Give it a goal.** Say “Keep the vendor decision on track. Check back in 1 minute.” Verify the time in **Goals**. Ask “Compare the two bids in the background and cite the evidence.” While the helper works, ask “What time is the decision due?” Both answers return to the conversation.
+3. **Change its authority.** Ask “Always allow email to maya@example.com” and confirm the exact rule. Request a draft and say “Send the draft to maya@example.com”. With one eligible draft, the assistant puts the saved text in **Local outbox**. Change the rule to “Always block email to maya@example.com” and confirm it. Incoming mail and channel posts cannot authorize delivery.
 
-Use **Morning briefing** to change the time or disconnect the samples. Use **Goals** to pause a follow-up. The original portfolio, memory, workspace, briefing and streaming session demos are under **Examples**. Those have their own state and controls.
+![The revised quote changes the recommendation and the team update stays in Activity.](docs/images/conversation.png)
+
+*Sample walkthrough with synthetic events and a test model. Live responses vary. [See the initial screen](docs/images/assistant.png).*
+
+Use **Morning briefing** to change the time or disconnect the samples. Use **Goals** to pause follow-ups. To try your own scenario, send a custom event.
+
+## What wakes a conversation
+
+There are two places to look after a restart. SQLite stores the inbox, goals, permissions and delivery receipts. Temporal keeps the Workflow’s execution history, pending Activities and timers. Keep both databases together across restarts.
+
+| Layer | Follow one event through the code |
+| --- | --- |
+| Automations | [Save the event and signal or start the Workflow](src/always_on_agents/assistant.py). The [inbox](src/always_on_agents/inbox.py) supplies the next event or due time. A timer wakes the Workflow to reread the current schedule. |
+| Agent | The [conversation Workflow](src/always_on_agents/workflows/assistant.py) processes one turn at a time. An [Activity](src/always_on_agents/activities/assistant.py) runs the [agent function](src/always_on_agents/agent/personal.py). A separate save checks authority and records the outcome. |
+| Compute | A [research helper](src/always_on_agents/workflows/assistant_research.py) records the evidence, draft and verification. It borrows a [workspace](src/always_on_agents/workflows/workspace.py) only to save the files, takes a snapshot and returns its answer through the inbox. Local directories simulate VMs and object storage. |
+
+**Bring your agent.** Start with [one Activity around your existing function](docs/use-a-pattern.md). A failure inside the turn can repeat the entire call. For expensive work, [record model and tool calls separately](docs/use-a-pattern.md#choose-what-a-retry-repeats). Those extra steps cost more to schedule and store, but you can reuse completed results after a failure.
 
 ## Route models by task
 
-Start with one model. When the assistant delegates a comparison, you can give the helper a larger model for its draft and verification. The original model still handles the conversation and presents the result.
-
-For a local example, first check that `ollama list` shows both models below. Use the names installed on your machine. Put these lines in `.env` next to this README, then restart the worker and web app.
+Start with one model. To give research a larger model, choose two installed models from `ollama list`. For example, put these settings in `.env` and restart the app and worker.
 
 ```dotenv
 AGENT_MODEL_PROVIDER=ollama
@@ -66,36 +70,51 @@ AGENT_OLLAMA_MODEL=gemma4:e2b
 AGENT_ROUTE_RESEARCH=ollama/gemma4:26b,ollama/gemma4:e2b
 ```
 
-Open **Models** to see the settings. Ask “Compare the bids in the background and cite both prices.” Open **Research details** under the reply for the full result and the model used at each step. You can also expand any recent turn in **Activity**. The second model on the research line is an optional backup for temporary provider failures.
+The larger model drafts and verifies the comparison. The smaller one handles conversation and can take over a failed research step on a Temporal retry. Open **Models** to see configured routes and **Research details** under a completed result to see which model answered each step. Follow **Inspect this research in Temporal** to open the helper’s history.
 
-The [routing guide](docs/reference.md#model-routing) covers all six tasks, provider boundaries and a recovery test that needs no model key. If you bring an existing agent, [choose which calls to route](docs/use-a-pattern.md#route-calls-from-your-agent).
-
-## What wakes a conversation
-
-A provider event, an owner message, a helper result or a due time can all start work. The browser can be closed. A waiting conversation occupies no worker thread or workspace.
-
-| Layer | What happens | Read first |
-| --- | --- | --- |
-| Automations | Persist an event once, wake the owner's Workflow, or wait until the next due time. Reload the current routine before doing work. | [Event intake](src/always_on_agents/assistant.py) and [inbox and timers](src/always_on_agents/inbox.py) |
-| Agent | Work through the inbox one turn at a time. Let the agent propose a reply, a goal, a draft or an investigation. Check permissions when saving. | [Conversation Workflow](src/always_on_agents/workflows/assistant.py) and [turn contract](src/always_on_agents/agent/personal.py) |
-| Compute | A research helper borrows a workspace to save its sources and answer, snapshots it, then releases it. Local directories stand in for VMs and object storage. | [Helper](src/always_on_agents/workflows/assistant_research.py) and [pool and leases](src/always_on_agents/workflows/workspace.py) |
-
-Start with [one Activity around your existing agent](docs/use-a-pattern.md). An interrupted turn can run again. If losing a completed model or tool call is expensive, [record those steps separately](docs/use-a-pattern.md#choose-what-a-retry-repeats). The research helper uses that second approach. The extra steps add scheduling, serialization and history costs.
+The [routing guide](docs/reference.md#model-routing) covers all six tasks, which providers receive the inputs and how to test recovery. An existing agent can [choose which calls to route](docs/use-a-pattern.md#route-calls-from-your-agent).
 
 ## Recovery drills
 
-**Stop the worker through a deadline.** After you see the follow-up time in Goals, stop only the worker. Wait past the due time. Restart it with `uv run agent-worker`. Look for one follow-up in Activity. Open **Temporal** to inspect the timer in `assistant-alice`. Then repeat with a goal you pause before it comes due.
+Stop the launcher so you can restart a worker on its own. Open three terminals in the repository root. In each, set the same local connection and data directory. The defaults below match the launcher. Adjust them if you used different ports or a different directory.
 
-**Hold the helper back.** Stop the all-queue worker and start `uv run agent-worker --queue agent-interactive --queue agent-scheduled`. Request background research. Send another question. In a separate terminal, run `uv run agent-worker --queue agent-background`. The result should come back without another prompt. Stop the split workers before returning to the normal startup commands.
+```bash
+export TEMPORAL_ADDRESS=127.0.0.1:7233 TEMPORAL_NAMESPACE=default
+export TEMPORAL_PROFILE= TEMPORAL_TLS=false TEMPORAL_API_KEY=
+export TEMPORAL_UI_URL=http://127.0.0.1:8233 AGENT_DATA_DIR=.data AGENT_WEB_PORT=8000
+```
 
-**Test the boundaries.** Run `uv run --locked --extra slack pytest -q`. The [research tests](tests/test_assistant_research.py) lose a return acknowledgement and fail a snapshot. The [permission tests](tests/test_personal_assistant.py) challenge stale approvals and changed drafts. [Slack tests](tests/test_slack_bot.py) exercise the SDK without posting messages.
+Run one block per terminal. For Bedrock, add `--extra bedrock` after `--locked` for the worker.
+
+```bash
+# Terminal 1
+mkdir -p "$AGENT_DATA_DIR"
+temporal server start-dev --ip 127.0.0.1 --port "${TEMPORAL_ADDRESS##*:}" --ui-port "${TEMPORAL_UI_URL##*:}" \
+  --db-filename "$AGENT_DATA_DIR/temporal.db"
+```
+
+```bash
+# Terminal 2
+uv run --locked agent-worker
+```
+
+```bash
+# Terminal 3
+uv run --locked agent-web
+```
+
+**Miss a deadline.** After you see a follow-up time in Goals, stop only the worker. Wait past the due time and restart it. Look for one follow-up in Activity and inspect the timer in `assistant-alice` in Temporal UI. Repeat with a goal you pause before it comes due.
+
+**Hold the helper back.** Replace the worker with `uv run --locked agent-worker --queue agent-interactive --queue agent-scheduled`. Request background research, then send another question. In a separate terminal, run `uv run --locked agent-worker --queue agent-background`. The result should arrive without another prompt. Stop both workers, the web app and the dev server before restarting the launcher.
+
+**Run the suite.** Use `uv run --locked --extra slack pytest -q`. The [research tests](tests/test_assistant_research.py) lose a return acknowledgement and fail a snapshot. The [permission tests](tests/test_personal_assistant.py) challenge stale approvals and changed drafts. [Slack tests](tests/test_slack_bot.py) exercise the SDK without posting messages.
 
 ## Design notes
 
-An event is unique by owner and source event ID. A stable hash of that pair identifies the agent turn, its helper and the local delivery. The browser approves a digest of the exact proposal. The database commits the outcome and local write together. A real destination must support its own idempotency key or reconciliation. [Integration limits and instructions](docs/use-a-pattern.md#connect-real-tools) cover that boundary.
+An owner and source event ID identify one inbox entry. A stable hash of that pair identifies the turn, its helper and the local delivery. Each approval binds to the exact proposal. A real destination must support its own idempotency key or reconciliation. [Connect real tools](docs/use-a-pattern.md#connect-real-tools) explains how to implement that boundary.
 
 ## Article to code
 
-The [original article map](docs/reference.md#article-to-code) and [detailed drills](docs/reference.md#recovery-drills) cover independent delivery, whole-turn and per-call retries, schedules, memory, approvals and workspace recovery. The [design brief](docs/spec.md) explains the product references and which choices are specific to this example.
+The **Examples** menu and `uv run agent --help` lead to the separate labs for sessions, portfolio checks, briefings, memory and workspace recovery. See the [article map](docs/reference.md#article-to-code), [detailed recovery drills](docs/reference.md#recovery-drills) and [design brief](docs/spec.md).
 
 [MIT license](LICENSE)

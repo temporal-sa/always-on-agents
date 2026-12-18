@@ -134,6 +134,7 @@
 .home-delivery time { display: block; }
 .home-delivery .home-exact { margin-top: 7px; }
 .home-row { padding: 15px 0; border-bottom: 1px solid var(--border); }
+.home-row > a { display: block; margin: 10px 0; text-decoration: underline; text-underline-offset: 3px; }
 .home-row:last-child { border: none; }
 .home-row .home-controls, .home-row .home-secondary, .home-row .home-exact { margin: 9px 0; }
 .home-row .home-secondary { font-size: 12px; padding: 6px 9px; }

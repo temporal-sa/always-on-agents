@@ -2,6 +2,7 @@ import pytest
 
 from always_on_agents.config import Settings, load_dotenv
 from always_on_agents.llm import ClaudeModel, provider_model
+from always_on_agents.llm_ollama import OllamaModel
 from always_on_agents.llm_openai import OpenAIModel
 
 
@@ -39,4 +40,5 @@ def test_unknown_provider_is_rejected():
 def test_each_provider_gets_its_client(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     assert isinstance(provider_model(Settings(model_provider="openai")), OpenAIModel)
+    assert isinstance(provider_model(Settings(model_provider="ollama")), OllamaModel)
     assert isinstance(provider_model(Settings()), ClaudeModel)

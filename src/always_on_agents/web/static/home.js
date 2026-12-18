@@ -1,3 +1,8 @@
+import {
+  providers, state, fill, el, api, toast, every, onCleanup,
+  fmtTime, wfLink, markdown,
+} from "./ui.js";
+
 // One durable conversation per demo user. The server owns the work and its
 // decisions. Browser state is limited to navigation, selection and drafts.
 const suggestions = [
@@ -16,7 +21,6 @@ const purposes = {
   personal: "Personal assistant", session: "Session lab", briefing: "Briefings",
   research: "Research", memory: "Memory", portfolio: "Portfolio",
 };
-const providers = { anthropic: "Anthropic", bedrock: "Amazon Bedrock", openai: "OpenAI", ollama: "Ollama" };
 
 const paths = {
   mail: "M3 5h18v14H3z M3 6l9 7 9-7",
@@ -53,7 +57,7 @@ function icon(name, size = 18) {
   return svg;
 }
 
-export function HomeView(root, { state, el, fill, api, every, markdown, wfLink, toast, fmtTime, onCleanup }) {
+export function HomeView(root) {
   const user = state.user;
   const url = "/api/assistant/" + encodeURIComponent(user);
   const draftKey = "aoa.home.draft." + user;
@@ -315,7 +319,8 @@ export function HomeView(root, { state, el, fill, api, every, markdown, wfLink, 
           reply && el("div", { class: "md", html: markdown(reply) }),
           event.source === "research" && event.status === "done" &&
             button("home-plain home-research-details", "Research details", () =>
-              openDialog("Research details", el("div", { class: "md", html: markdown(event.text) }), eventModels(event)),
+              openDialog("Research details", el("div", { class: "md", html: markdown(event.text) }),
+                eventModels(event), researchLink(event)),
             icon("models", 15), "Research details", icon("next", 14)),
           event.card && reviewCard(event))));
   }
@@ -374,7 +379,7 @@ export function HomeView(root, { state, el, fill, api, every, markdown, wfLink, 
     openDialog("Connect Slack", muted("The optional Slack bridge sends real DMs to the owner, including notifications about work from this page. It can watch selected channels for context."),
       el("a", { href: "/guide/slack", target: "_blank", rel: "noopener" }, "Read the Slack setup guide ↗"),
       muted("Once configured, start the bridge from the project directory."),
-      el("code", {}, "uv run --extra slack agent-slack --user " + user));
+      el("code", {}, "uv run --locked --extra slack agent-slack --user " + user));
   }
 
   function sampleDialog(source = "mail") {
@@ -423,6 +428,10 @@ export function HomeView(root, { state, el, fill, api, every, markdown, wfLink, 
         () => onSelect(key), icon(key, 20), labels[key]));
   }
 
+  function researchLink(event) {
+    return event.research_workflow_id && wfLink(event.research_workflow_id, "Inspect this research in Temporal");
+  }
+
   function eventModels(event) {
     const routes = [...(event.research_routes || []), event.model_route].filter(Boolean);
     if (!routes.length) return null;
@@ -443,6 +452,7 @@ export function HomeView(root, { state, el, fill, api, every, markdown, wfLink, 
           el("span", { class: "home-state", "data-status": event.status }, outcome)),
         el("span", { class: "home-preview" }, event.reply || event.text), stamp(event.created_at)),
       eventModels(event),
+      researchLink(event),
       event.sender && el("strong", {}, event.sender),
       event.source === "research" ? el("div", { class: "md", html: markdown(event.text) })
         : el("div", { class: "home-exact" }, event.text),
