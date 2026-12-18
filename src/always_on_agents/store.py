@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS ops (
     op TEXT NOT NULL, key TEXT NOT NULL, attempt INTEGER NOT NULL,
     detail TEXT NOT NULL DEFAULT '', at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS ops_by_key ON ops(op,key,attempt);
 CREATE TABLE IF NOT EXISTS faults (
     name TEXT PRIMARY KEY, remaining INTEGER NOT NULL, mode TEXT NOT NULL
 );
@@ -180,6 +181,15 @@ class AppStore:
             conn.execute(
                 "INSERT INTO ops (op, key, attempt, detail, at) VALUES (?, ?, ?, ?, ?)",
                 (op, key, attempt, detail, now_iso()),
+            )
+
+    def model_unavailable(self, key: str, attempt: int) -> bool:
+        with self._conn() as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM ops WHERE op='model_unavailable' AND key=? AND attempt=?", (key, attempt)
+                ).fetchone()
+                is not None
             )
 
     def ops(

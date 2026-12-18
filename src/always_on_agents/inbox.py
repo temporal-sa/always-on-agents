@@ -186,10 +186,46 @@ def events_after(store, user, position):
         return [_event(row, now) for row in rows]
 
 
+def _attach_routes(db, user, timeline):
+    """Read the routes used at the time, even if today's configuration has changed."""
+    calls = {}
+    for item in timeline:
+        if item["status"] != "done":
+            continue
+        calls[task_key(user, item["id"])] = (item, "")
+        if item["source"] == "research":
+            task = item["id"].removeprefix("research:")
+            for step, label in (("draft", "Draft"), ("verify", "Verification")):
+                calls[f"research-{task}/{step}"] = (item, label)
+    if not calls:
+        return
+    # Keep successful responses separate from attempts, including older calls
+    # without attribution. Resolve in call order so Draft precedes Verification.
+    rows = db.execute(
+        """SELECT key,attempt,detail FROM ops WHERE op='model_response'
+        AND key IN (SELECT value FROM json_each(?)) ORDER BY id""",
+        (json.dumps(list(calls)),),
+    )
+    latest = {row["key"]: row for row in rows}
+    for key, (item, step) in calls.items():
+        if key not in latest:
+            continue
+        row = latest[key]
+        route = json.loads(row["detail"])
+        if route.get("purpose") != ("research" if step else "personal"):
+            continue
+        route["attempt"] = row["attempt"]
+        if step:
+            item.setdefault("research_routes", []).append({"step": step, **route})
+        else:
+            item["model_route"] = route
+
+
 def view(store, user):
     with store._conn() as db:
         p = _profile(db, user)
         timeline = _history(db, user, datetime.now(UTC))
+        _attach_routes(db, user, timeline)
         deliveries = [
             dict(row)
             for row in db.execute(

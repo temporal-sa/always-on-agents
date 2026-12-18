@@ -1,8 +1,8 @@
 # AGENTS.md
 
-A Temporal reference implementation (Python 3.12, `temporalio` 1.36.1) of an
-personal assistant with portfolio and briefing examples that runs on Claude by default, or on Claude via
-Amazon Bedrock or OpenAI models (`AGENT_MODEL_PROVIDER`). `docs/reference.md` maps each article
+A Temporal reference implementation (Python 3.12, `temporalio` 1.36.1) of a
+personal assistant with portfolio and briefing examples. Claude is the default.
+The worker can route individual tasks to Claude, Bedrock, OpenAI or local Ollama. `docs/reference.md` maps each article
 section to the code. This file lists the rules an edit must keep.
 
 ## Check every change
@@ -27,12 +27,13 @@ node --check src/always_on_agents/web/static/home.js
 
 ## Rules
 
-- **The app always runs on real models**, from the configured provider: `anthropic`, `bedrock` or `openai`.
-  - Never add a scripted, offline or mock model path under `src/`. The owner removed one on purpose.
-  - The worker refuses to start without access to the configured provider, by design.
+- **The app always runs real inference** through `anthropic`, `bedrock`, `openai` or `ollama`.
+  - Never add scripted responses or a mock model path under `src/`. Ollama uses installed model weights.
+  - Check every selected primary and backup before polling. Keep provider selection inside Activities.
+  - Give each model step a stable, distinct `log_key` to scope fallback to the failed call.
   - The only test double is `tests/fake_model.py`, passed in through `build_workers(model=...)`.
 - **The conversation format is Claude Messages everywhere**: Workflow state, `ModelRequest`, `ModelResponse`.
-  - Provider differences stay inside the model clients (`llm.py`, `llm_openai.py`).
+  - Provider differences stay inside the model clients (`llm.py`, `llm_openai.py`, `llm_ollama.py`).
   - A new provider is a new client with `complete(ModelRequest) -> ModelResponse` that translates at the edge.
   - Never put provider-specific branches in Workflows or the agent loop.
 - **Never read, print or commit `.env`.** It holds the API key.

@@ -73,6 +73,43 @@ The [save step](../src/always_on_agents/inbox.py) checks source, current permiss
 
 For delegated research, use [build_workers](../src/always_on_agents/worker.py) with `run_turn=your_callback`, a configured model, an executor and `settings.all_queues`. The callback must also render events with `source="research"`. Start the helper only from an owner request. Its result comes back as a separate event. The compact worker alone has no research or workspace worker.
 
+## Route calls from your agent
+
+The adapters above keep your existing agent’s model selection. A custom
+`run_turn` can continue to use its own SDK and delegate expensive work to the
+built-in helper. In that case only the helper follows `AGENT_ROUTE_RESEARCH`.
+The personal override applies to the built-in personal agent.
+
+If your own loop accepts a model client, construct it once in the worker with
+[build_model](../src/always_on_agents/llm.py). Call it inside an Activity.
+The following function shows the boundary for a read-only research step.
+
+```python
+from always_on_agents.domain import ModelRequest
+from always_on_agents.llm import build_model, verify_model_access
+from always_on_agents.store import AppStore
+
+async def make_research_step(settings):
+    await verify_model_access(settings)
+    model = build_model(settings, AppStore(settings.data_dir))
+
+    async def draft(turn_id, question):
+        return await model.complete(ModelRequest(
+            purpose="research",
+            system="Summarize the supplied evidence and cite your sources.",
+            messages=[{"role": "user", "content": question}],
+            log_key=f"{turn_id}/draft",
+        ))
+
+    return draft
+```
+
+Give each step a distinct key that stays the same across attempts. A verification
+call would use `f"{turn_id}/verify"`. Keep the store shared across workers.
+A retry can then distinguish a provider outage on one call from an unrelated
+failure later in the turn. The [routing guide](reference.md#model-routing)
+covers backups and how to inspect the result.
+
 ## Choose what a retry repeats
 
 | Integration | Recorded work | Recovery cost |

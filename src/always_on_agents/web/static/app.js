@@ -307,10 +307,10 @@ function renderEnv() {
     fill(env, el("div", { class: "row" }, badge("Server unreachable", "bad")));
     return;
   }
-  const provider = { anthropic: "Claude", bedrock: "Claude on Bedrock", openai: "OpenAI" }[c.model_provider] || c.model_provider;
-  const model = badge(`${provider} · ${c.model}`, "accent");
-  fill(env, 
-    el("div", { class: "row" }, model),
+  const provider = { anthropic: "Claude", bedrock: "Claude on Bedrock", openai: "OpenAI", ollama: "Ollama" }[c.model_provider] || c.model_provider;
+  fill(env,
+    el("div", { class: "row" }, "Configured default", badge(provider, "accent")),
+    el("code", { style: "overflow-wrap:anywhere" }, c.model),
     el("div", { class: "row" }, "Namespace ", el("code", {}, c.namespace)),
     el(
       "div",

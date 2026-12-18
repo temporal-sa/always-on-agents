@@ -26,14 +26,14 @@ from typing import Any
 
 @dataclass
 class ModelRequest:
-    purpose: str  # "briefing" | "session" | "research" | "memory" | "portfolio"
+    purpose: str  # "personal" | "briefing" | "session" | "research" | "memory" | "portfolio"
     system: str
     messages: list[dict[str, Any]]
     tools: list[dict[str, Any]] = field(default_factory=list)
     output_schema: dict[str, Any] | None = None
     max_tokens: int = 16000
     effort: str = "medium"
-    # Recorded in the operation log so drills can show which calls repeated.
+    # Stable across retries, unique per model step. Required for Activity failover.
     log_key: str = ""
 
 

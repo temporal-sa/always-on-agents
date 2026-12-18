@@ -211,6 +211,14 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
         return {
             "model_provider": settings.model_provider,
             "model": settings.model_id,
+            "model_routes": [
+                {
+                    "purpose": purpose,
+                    **dataclasses.asdict(route.primary),
+                    "fallback": dataclasses.asdict(route.fallback) if route.fallback else None,
+                }
+                for purpose, route in settings.model_routes.items()
+            ],
             "namespace": tc().namespace,
             "temporal_ui": os.environ.get("TEMPORAL_UI_URL", "http://localhost:8233").rstrip("/"),
             "queues": list(settings.all_queues),

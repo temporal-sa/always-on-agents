@@ -4,7 +4,7 @@ Maya needs a vendor recommendation. The cheaper bid leaves Saturday uncovered. T
 
 Close the tab. When you come back, the same conversation should tell you what changed, which bid now fits, and what needs your approval. A routine update about team photos belongs in **Activity**.
 
-[Run a recovery test](#quickstart) · [Try the assistant](#try-the-assistant) · [Bring your agent](docs/use-a-pattern.md) · [Connect Slack](docs/slack.md) · [Design and scope](docs/spec.md)
+[Run a recovery test](#quickstart) · [Try the assistant](#try-the-assistant) · [Bring your agent](docs/use-a-pattern.md) · [Route models](#route-models-by-task) · [Connect Slack](docs/slack.md) · [Design and scope](docs/spec.md)
 
 ![A revised quote changes the recommendation. The meeting moves earlier and the team update stays in Activity.](docs/images/conversation.png)
 
@@ -25,7 +25,7 @@ The test starts a local Temporal server, stops the workers, submits a calendar c
 The interactive app calls a real model. Use synthetic inputs. Model calls can incur charges, and Temporal records Activity inputs and outputs. Email goes to a local outbox. The optional Slack bridge sends real DMs when configured.
 
 1. Install the Temporal CLI and run `uv sync --locked` in this checkout.
-2. Give the worker access to a model. For Claude, set `ANTHROPIC_API_KEY` or use `ant auth login`. For OpenAI, set `AGENT_MODEL_PROVIDER=openai` and `OPENAI_API_KEY`. The worker checks access on startup. See [model settings and Bedrock](docs/reference.md#model-providers) for alternatives and model ID overrides.
+2. Give the worker access to a model. For Claude, set `ANTHROPIC_API_KEY` or use `ant auth login`. For OpenAI, set `AGENT_MODEL_PROVIDER=openai` and `OPENAI_API_KEY`. The worker checks access on startup. See [model settings, local Ollama and Bedrock](docs/reference.md#model-providers) for alternatives and model ID overrides.
 3. Run one command per terminal from the same directory. Keep the local database and Temporal history together across restarts.
 
 ```bash
@@ -53,6 +53,22 @@ Open [the assistant](http://127.0.0.1:8000/). The user selector has no sign-in. 
 3. **Change its authority.** Ask “Always allow email to maya@example.com” and confirm the exact rule. Ask for a draft, then say “Send the draft to maya@example.com”. With one eligible draft, the assistant can put the saved text in **Local outbox**. Check the receipt. Change the rule to “Always block email to maya@example.com” and confirm it. Incoming mail and channel posts can never authorize delivery.
 
 Use **Morning briefing** to change the time or disconnect the samples. Use **Goals** to pause a follow-up. The original portfolio, memory, workspace, briefing and streaming session demos are under **Examples**. Those have their own state and controls.
+
+## Route models by task
+
+Start with one model. When the assistant delegates a comparison, you can give the helper a larger model for its draft and verification. The original model still handles the conversation and presents the result.
+
+For a local example, first check that `ollama list` shows both models below. Use the names installed on your machine. Put these lines in `.env` next to this README, then restart the worker and web app.
+
+```dotenv
+AGENT_MODEL_PROVIDER=ollama
+AGENT_OLLAMA_MODEL=gemma4:e2b
+AGENT_ROUTE_RESEARCH=ollama/gemma4:26b,ollama/gemma4:e2b
+```
+
+Open **Models** to see the settings. Ask “Compare the bids in the background and cite both prices.” Open **Research details** under the reply for the full result and the model used at each step. You can also expand any recent turn in **Activity**. The second model on the research line is an optional backup for temporary provider failures.
+
+The [routing guide](docs/reference.md#model-routing) covers all six tasks, provider boundaries and a recovery test that needs no model key. If you bring an existing agent, [choose which calls to route](docs/use-a-pattern.md#route-calls-from-your-agent).
 
 ## What wakes a conversation
 

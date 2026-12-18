@@ -145,7 +145,7 @@ records email delivery locally. Only the [optional Slack bridge](slack.md) posts
 
 ### Model providers
 
-`AGENT_MODEL_PROVIDER` picks where the model runs. Set it in `.env` and
+`AGENT_MODEL_PROVIDER` picks the default provider. Set it in `.env` and
 restart the worker and the web server.
 
 | Provider | Credentials | Model setting (default) |
@@ -153,11 +153,13 @@ restart the worker and the web server.
 | `anthropic` (default) | `ANTHROPIC_API_KEY` or an `ant auth login` profile | `AGENT_CLAUDE_MODEL` (`claude-opus-5-5`) |
 | `bedrock` | `AWS_REGION`, plus `AWS_BEARER_TOKEN_BEDROCK` or standard AWS credentials (environment, profile, SSO). Run `uv sync --locked --extra bedrock` first. | `AGENT_BEDROCK_MODEL` (`anthropic.claude-opus-5-5`) |
 | `openai` | `OPENAI_API_KEY` | `AGENT_OPENAI_MODEL` (`gpt-6.2-sol`) |
+| `ollama` | A local Ollama server with the model installed. Set `AGENT_OLLAMA_URL` if the server uses a different loopback address than `http://127.0.0.1:11434`. | `AGENT_OLLAMA_MODEL` (`gemma4:e2b`) |
 
-The worker checks model access before it starts polling. For the Claude API
-and OpenAI, it looks up the configured model. For Bedrock, it checks the AWS
-libraries, region, and credentials locally. If the provider rejects the model,
-set the model variable above to an ID your account can use.
+Before polling, the worker checks every distinct primary and backup the routes use.
+For Claude and OpenAI it looks up the model. For Bedrock it checks the AWS libraries,
+region and credentials locally. For Ollama it checks the list of locally installed
+models. It never downloads a model. A failing check stops startup, even for a
+backup. These checks do not exercise inference, tools or structured output.
 
 The worker, CLI, and web server load `.env` from the current directory. Shell
 variables take precedence over values in that file. When signing in with
@@ -169,11 +171,16 @@ variables take precedence over values in that file. When signing in with
 - Errors are classified as retryable (429, 5xx, connection) or not (400,
   401, 403, 404, and OpenAI's `insufficient_quota`). `retry-after` becomes
   the next retry delay.
-- Requests set `effort` explicitly, and memory proposals use structured
-  output.
+- The hosted clients set reasoning effort. Memory proposals use structured output.
 
 #### Provider details
 
+- The [Ollama client](../src/always_on_agents/llm_ollama.py) calls a loopback server.
+  Use locally installed models with structured output support and, for the tool
+  examples, tool calling. It constrains personal turns to a decision followed,
+  when needed, by a second request for the chosen action’s fields. Both requests
+  share one Activity retry boundary. A retry can repeat both. On a laptop,
+  loading a different model can take longer than generating a short reply.
 - The **Claude API** adapter opts into server-side refusal fallbacks (`fallbacks: "default"`).
 - The **Bedrock** adapter uses Anthropic's Bedrock client (`AsyncAnthropicBedrockMantle`).
   Server-side fallbacks aren't offered there, so the SDK's client-side
@@ -190,6 +197,62 @@ variables take precedence over values in that file. When signing in with
 Because the format in Workflow state doesn't change, you can switch provider
 with sessions still open. Each adapter skips the blocks only the other
 provider can read.
+
+### Model routing
+
+The agent knows which job it is doing before it calls a model. The
+[router](../src/always_on_agents/routing.py) reads that job from
+`ModelRequest.purpose` inside an Activity. It looks up a configured route
+without another model call. The Workflow and its event history keep the
+same data format.
+
+| Setting | Calls it controls |
+| --- | --- |
+| `AGENT_ROUTE_PERSONAL` | Built-in assistant turns, including incoming events, reminders, the morning brief and presentation of the research result |
+| `AGENT_ROUTE_RESEARCH` | The helper’s draft and verification, plus research summaries in the original examples |
+| `AGENT_ROUTE_SESSION` | The interactive Session example |
+| `AGENT_ROUTE_BRIEFING` | The separate Briefings example |
+| `AGENT_ROUTE_MEMORY` | Memory consolidation |
+| `AGENT_ROUTE_PORTFOLIO` | Analysis of the portfolio evidence |
+
+Leave a setting out to keep the default. Specify `provider/model` to override it.
+An optional second `provider/model` after a comma names the backup. For instance,
+`AGENT_ROUTE_RESEARCH=ollama/gemma4:26b,ollama/gemma4:e2b` keeps research on
+the local server and uses the smaller model if the larger one becomes unavailable.
+To use a hosted model just for research, set `AGENT_ROUTE_RESEARCH=openai/gpt-6.2-sol`
+and configure its credentials. **Each selected provider can receive the inputs for
+that step**, including source documents and recent messages. Check both destinations
+before enabling a backup. A chat message cannot change the routing table.
+
+**What happens on a retry.** Suppose the draft succeeds and the verification
+provider times out. The worker records the outage for that verification step
+and lets Temporal schedule the retry. On the next attempt the worker uses the
+backup and reuses the recorded draft. If the backup also has a temporary outage,
+later attempts stay on the backup until the Activity runs out of retries. A new
+request starts with its primary. The router has a four-minute deadline per model
+call so a stalled request can be recorded before a five-minute Activity expires.
+
+Only recorded rate limits, connection errors, timeouts and retryable HTTP errors
+qualify. A valid rate-limit delay carries through to Temporal. A tool failure,
+a worker that disappeared before recording the error, a refusal, invalid credentials
+or an invalid plan does not select a backup. Claude’s own refusal handling is
+separate. Calling the router outside an Activity makes one primary attempt.
+
+**How to check.** Start the worker and web app with the same settings and shared
+application database. **Models** shows the web app’s configuration. Expand an
+entry in **Activity** to see successful responses recorded by the worker, including
+the attempt number. Older entries may have no model information. The operation log
+records `model_call` for attempts and `model_response` for answers. Route metadata
+contains model identifiers and purpose. Keep secrets in provider credentials and
+sensitive input out of step IDs. Across machines, replace the local SQLite store
+with a shared durable store for receipts and outage records.
+
+Run this test to interrupt verification and replay both Workflows. It uses a local
+Temporal server and simulated provider responses.
+
+```bash
+uv run --locked pytest -q tests/test_routing.py::test_research_route_and_recovery_on_real_temporal
+```
 
 ### Temporal Cloud
 

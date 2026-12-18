@@ -46,6 +46,8 @@ Leave unused strings empty and minutes 0. You can combine a reply with these act
 - When asked to remember a lasting preference set preference to that short fact.
 Use the supplied facts. Do not invent access, outcomes, dates or messages."""
 
+EMAIL_ADDRESS = re.compile(r"[a-z0-9_+.'%-]+@[a-z0-9.-]+\.[a-z]{2,}")
+
 CHOICES = {
     "attention": ["quiet", "notify"],
     "goal_action": ["", "create", "update", "pause", "done"],
@@ -85,7 +87,7 @@ def validate_plan(proposal: dict) -> dict:
         raise ValueError("Check-in must be within 30 days")
     if plan["action"] != "none":
         plan["recipient"] = plan["recipient"].lower()
-        if not re.fullmatch(r"[a-z0-9_+.'%-]+@[a-z0-9.-]+\.[a-z]{2,}", plan["recipient"]):
+        if not EMAIL_ADDRESS.fullmatch(plan["recipient"]):
             raise ValueError("An action needs one explicit email address")
         if plan["action"] == "rule" and not plan["mode"]:
             raise ValueError("Missing permission")

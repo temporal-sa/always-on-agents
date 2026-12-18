@@ -22,6 +22,8 @@ Build on [the existing sample data](https://github.com/temporal-sa/always-on-age
 | Agent | One conversation, current goals, memory, tool selection, delegated work and permissions | Ordinary turns can use an existing agent function. An expensive helper records steps independently and brings its result back while the conversation stays available. |
 | Compute | Workspace ownership, file restoration, save and release | A research result survives the worker. Waiting for a person or a timer holds no workspace. |
 
+Within the agent layer, [model routing](reference.md#model-routing) lets a developer reserve a different model for costly research. The helper records drafting and verification separately. A provider failure during verification can switch that step to a configured backup without repeating the draft. This routing policy is a design choice for the sample.
+
 ## How the two workflow guides shaped this example
 
 | Evidence in the supplied guides | Choice here | How to tell whether it works |

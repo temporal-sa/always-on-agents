@@ -12,6 +12,11 @@ const labels = {
   morning: "Morning briefing", follow_up: "Follow-up", research: "Research", start: "Getting started",
 };
 const permissions = { ask: "Ask first", allow: "Always allow", block: "Always block" };
+const purposes = {
+  personal: "Personal assistant", session: "Session lab", briefing: "Briefings",
+  research: "Research", memory: "Memory", portfolio: "Portfolio",
+};
+const providers = { anthropic: "Anthropic", bedrock: "Amazon Bedrock", openai: "OpenAI", ollama: "Ollama" };
 
 const paths = {
   mail: "M3 5h18v14H3z M3 6l9 7 9-7",
@@ -23,6 +28,7 @@ const paths = {
   clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 7v5l3 2",
   sunrise: "M2 17h20 M4 20h16 M6 17a6 6 0 1 1 12 0 M12 3v4 M3 7l3 3 M21 7l-3 3",
   activity: "M2 12h5l3-8 4 16 3-8h5",
+  models: "M12 3 2 8l10 5 10-5z M2 12l10 5 10-5 M2 16l10 5 10-5",
   grid: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
   arrow: "M12 20V4 M5 11l7-7 7 7",
   next: "M5 12h14m-6-6 6 6-6 6",
@@ -95,6 +101,26 @@ export function HomeView(root, { state, el, fill, api, every, markdown, wfLink, 
           el("a", { href: a.hash, onclick: closeDialog }, a.lastChild.textContent.trim(), icon("next")))));
   }
 
+  function modelName({ provider, model }) {
+    return el("span", { class: "home-model-name" }, providers[provider] || provider, " · ",
+      el("span", { class: "home-model-id" }, model));
+  }
+
+  function models() {
+    const config = state.config;
+    const routes = config?.model_routes;
+    openDialog("Models",
+      muted("The web app uses these settings for each task. A fallback can take over on the next retry after a temporary provider failure."),
+      config?.model_provider && config.model && el("div", { class: "home-model-default" },
+        icon("models", 18), el("strong", {}, "Default"), modelName({ provider: config.model_provider, model: config.model })),
+      routes?.length ? el("dl", { class: "home-models" }, routes.map((route) =>
+        el("div", {}, el("dt", {}, purposes[route.purpose] || route.purpose),
+          el("dd", {}, modelName(route),
+            route.fallback && el("div", { class: "home-fallback" }, "Fallback · ", modelName(route.fallback))))))
+        : muted("Model choices by task are unavailable."),
+      muted("Expand an event in Activity to see which models actually answered."));
+  }
+
   function profile() {
     const field = el("input", { value: user, required: true, maxlength: 48, pattern: "[A-Za-z0-9_\\-]+", autocomplete: "off" });
     const config = state.config;
@@ -107,7 +133,9 @@ export function HomeView(root, { state, el, fill, api, every, markdown, wfLink, 
         existing.dispatchEvent(new Event("change"));
       } }, el("label", {}, "User ID", field), muted("Use letters, digits, underscores or hyphens."),
       el("button", { class: "home-primary" }, "Switch user")),
-      config && muted([config.model, config.namespace].filter(Boolean).join(" · ")),
+      config && el("p", { class: "home-muted" },
+        "Configured default · ", modelName({ provider: config.model_provider, model: config.model }),
+        el("br"), "Temporal namespace · ", config.namespace),
       data?.timeline.length > 0 && wfLink(data.workflow_id, "Inspect this assistant in Temporal"));
   }
 
@@ -116,6 +144,7 @@ export function HomeView(root, { state, el, fill, api, every, markdown, wfLink, 
       el("span", {}, "Always-on", el("span", { class: "home-brand-extra" }, " Assistant"))),
     el("div", { class: "home-controls" },
       detailsToggle,
+      button("home-plain home-model-button", "Models", models, icon("models", 17), "Models"),
       button("home-plain", "Examples", examples, icon("grid", 16), el("span", { class: "home-wide" }, "Examples")),
       button("home-profile", "Demo user " + user, profile,
         el("span", { class: "home-avatar" }, user.slice(0, 1).toUpperCase()),
@@ -284,6 +313,10 @@ export function HomeView(root, { state, el, fill, api, every, markdown, wfLink, 
         el("div", {}, el("div", { class: "home-origin" }, source, !mine && stamp(event.created_at)),
           event.status === "queued" && !reply ? muted("Waiting for a response…") : null,
           reply && el("div", { class: "md", html: markdown(reply) }),
+          event.source === "research" && event.status === "done" &&
+            button("home-plain home-research-details", "Research details", () =>
+              openDialog("Research details", el("div", { class: "md", html: markdown(event.text) }), eventModels(event)),
+            icon("models", 15), "Research details", icon("next", 14)),
           event.card && reviewCard(event))));
   }
 
@@ -390,6 +423,17 @@ export function HomeView(root, { state, el, fill, api, every, markdown, wfLink, 
         () => onSelect(key), icon(key, 20), labels[key]));
   }
 
+  function eventModels(event) {
+    const routes = [...(event.research_routes || []), event.model_route].filter(Boolean);
+    if (!routes.length) return null;
+    return el("div", { class: "home-event-models" }, routes.map((route) => {
+      const purpose = route.purpose === "personal" ? "Assistant" : purposes[route.purpose] || route.purpose;
+      const label = purpose + " " + (route.step?.toLowerCase() || "turn");
+      return el("div", {}, el("strong", {}, label), route.fallback ? " · Fallback" : " · Primary",
+        " · Attempt ", route.attempt, modelName(route));
+    }));
+  }
+
   function activityItem(event) {
     const summary = event.source === "user" ? "Your message" : labels[event.source] || event.source;
     const outcome = event.card?.status || (event.status !== "done" ? event.status : event.attention === "quiet" ? "Quiet" : "In chat");
@@ -398,8 +442,10 @@ export function HomeView(root, { state, el, fill, api, every, markdown, wfLink, 
         el("span", { class: "home-row-title" }, icon(event.source === "user" ? "chat" : event.source, 15), summary,
           el("span", { class: "home-state", "data-status": event.status }, outcome)),
         el("span", { class: "home-preview" }, event.reply || event.text), stamp(event.created_at)),
+      eventModels(event),
       event.sender && el("strong", {}, event.sender),
-      el("div", { class: "home-exact" }, event.text),
+      event.source === "research" ? el("div", { class: "md", html: markdown(event.text) })
+        : el("div", { class: "home-exact" }, event.text),
       event.reply && el("div", { class: "md", html: markdown(event.reply) }),
       event.card?.status === "pending" && button("home-secondary", "Review in chat", () => jumpToReview(event.id), "Review in chat"));
   }

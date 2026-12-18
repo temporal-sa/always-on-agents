@@ -9,6 +9,7 @@ source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "openai" },
     { name = "temporalio" },
     { name = "uvicorn" },
@@ -24,7 +25,6 @@ slack = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
 ]
@@ -34,6 +34,7 @@ requires-dist = [
     { name = "anthropic", specifier = ">=2.12.0" },
     { name = "anthropic", extras = ["bedrock"], marker = "extra == 'bedrock'", specifier = ">=2.12.0" },
     { name = "fastapi", specifier = ">=0.165.0" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "openai", specifier = ">=3.57.0" },
     { name = "slack-sdk", marker = "extra == 'slack'", specifier = ">=3.39,<4" },
     { name = "temporalio", specifier = ">=1.36.1" },
@@ -43,7 +44,6 @@ provides-extras = ["slack", "bedrock"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.28.1" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", specifier = ">=1.5.0" },
 ]
