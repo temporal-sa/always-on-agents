@@ -31,7 +31,7 @@ Install the Temporal CLI. Pick one model provider in a local `.env` next to this
 bash scripts/run-local.sh
 ```
 
-The [launcher](scripts/run-local.sh) starts a local Temporal server, worker and web app. When you see `worker polling` and `Uvicorn running`, open [the assistant](http://127.0.0.1:8000/) and [Temporal UI](http://127.0.0.1:8233/). Press Ctrl-C to stop the processes. The next run reuses the data in `.data/`.
+The [launcher](scripts/run-local.sh) starts a local Temporal server, worker and web app. When you see `worker polling` and `Uvicorn running`, open [the assistant](http://127.0.0.1:8000/) and [Temporal UI](http://127.0.0.1:8233/). You can also [inspect history from the terminal](docs/reference.md#inspect-a-conversation-in-temporal). Press Ctrl-C to stop the processes. The next run reuses the data in `.data/`.
 The launcher always uses a local Temporal server and the `default` namespace. To override the data directory or ports, export `AGENT_DATA_DIR`, `AGENT_WEB_PORT`, `AGENT_TEMPORAL_PORT` or `AGENT_TEMPORAL_UI_PORT` in your shell before launching. For [Temporal Cloud](docs/reference.md#temporal-cloud), run the worker and web app separately.
 
 **Use synthetic inputs.** The web app has no sign-in. Keep it on localhost. Real models receive the inputs and can incur charges. Temporal records Activity inputs and outputs. Email stays in a local outbox. The optional [Slack bridge](docs/slack.md) sends real DMs.

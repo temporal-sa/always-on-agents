@@ -91,6 +91,18 @@ uv run agent feedback alice "Only alert me on moves of 10% or more." --batch-siz
 Portfolio checks read the published notes. Morning reports assemble saved
 findings without another model call.
 
+### Inspect a conversation in Temporal
+
+Open **Temporal** in the assistant sidebar for the owner’s Workflow or **Research details → Inspect this research in Temporal** for one helper. The helper has its own history, so you can see its draft and verification complete independently.
+
+If the bundled Temporal UI opens a blank page, inspect the same history with the CLI. Set the [local connection variables](../README.md#recovery-drills) first. For a different demo user, replace `alice` below. For a research run, copy the Workflow ID after `/workflows/` in the link.
+
+```bash
+temporal workflow show --address "$TEMPORAL_ADDRESS" --workflow-id assistant-alice
+```
+
+Look for a timer after setting a goal, or a child Workflow start after asking for background research. History can contain message text and model inputs. Review it before sharing.
+
 ### Web frontend
 
 The web app is a FastAPI layer over the same helpers the CLI uses. The frontend
