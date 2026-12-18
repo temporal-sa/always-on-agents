@@ -53,12 +53,26 @@ from .workflows.workspace import WorkspaceLeaseWorkflow, WorkspacePoolWorkflow, 
 async def start_turn(
     client: Client, settings: Settings, user_id: str, turn_id: str, *, deliver: bool = True
 ) -> WorkflowHandle[BriefingTurnWorkflow, TurnOutcome]:
-    return await client.start_workflow(
-        BriefingTurnWorkflow.run,
-        BriefingTurnInput(user_id=user_id, deliver=deliver),
-        id=turn_id,
-        task_queue=settings.interactive_queue,
-    )
+    """A repeated request can recover its result, including after the turn closes."""
+    request = BriefingTurnInput(user_id=user_id, deliver=deliver)
+    try:
+        return await client.start_workflow(
+            BriefingTurnWorkflow.run,
+            request,
+            id=turn_id,
+            task_queue=settings.interactive_queue,
+            id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+        )
+    except WorkflowAlreadyStartedError as err:
+        # Check the original request before returning another run's result.
+        existing = client.get_workflow_handle_for(BriefingTurnWorkflow.run, turn_id, run_id=err.run_id)
+        first = await anext(existing.fetch_history_events(page_size=1))
+        start = first.workflow_execution_started_event_attributes
+        if start.workflow_type.name == "BriefingTurnWorkflow":
+            (original,) = await client.data_converter.decode(start.input.payloads, [BriefingTurnInput])
+            if original == request:
+                return existing
+        raise ValueError("This turn ID already names a different request.") from None
 
 
 # -- portfolio submissions -----------------------------------------------------

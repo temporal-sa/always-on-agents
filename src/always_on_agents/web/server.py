@@ -1,11 +1,11 @@
-"""Web frontend for the always-on portfolio and briefing assistant.
+"""Web frontend for the personal assistant and the original reference examples.
 
 A small FastAPI server over the same helpers the CLI uses (``app.py``), plus
 a static single-page UI. The server is stateless: everything it shows comes
 from Temporal (Workflow queries, Activity and Schedule descriptions) or the
 application's own store.
 
-The Portfolio, Briefings, and Memory views are read-only. You act through the assistant
+The Portfolio, Briefings, and Memory views are read-only. You act through the Session lab
 (a session Workflow), which schedules briefings and feeds memory itself;
 operator actions, such as retrying a stuck memory publication, live with the
 alerts in Operations.
@@ -199,6 +199,10 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
     async def _update_failed(_: Request, err: WorkflowUpdateFailedError) -> JSONResponse:
         cause = getattr(err.cause, "message", None) or str(err.cause or err)
         return JSONResponse({"detail": cause}, status_code=409)
+
+    from .personal import register
+
+    register(api, tc, settings, store, _check_id)
 
     # -- config ------------------------------------------------------------------
 

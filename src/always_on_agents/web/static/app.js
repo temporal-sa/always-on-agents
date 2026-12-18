@@ -2,6 +2,8 @@
 // Every view reads live state from the server, which reads it from Temporal
 // (Workflow queries, Activity and Schedule descriptions) and the app's store.
 
+import { HomeView } from "./home.js";
+
 const SAFE_ID = /^[A-Za-z0-9_-]{1,48}$/;
 const SUGGESTIONS = [
   "Check my portfolio now",
@@ -271,6 +273,7 @@ function markdown(src) {
 // ---------------------------------------------------------------------------
 
 const VIEWS = {
+  home: (root) => HomeView(root, { state, el, fill, api, every, markdown, wfLink, toast, fmtTime, onCleanup }),
   assistant: AssistantView,
   portfolio: PortfolioView,
   briefings: BriefingsView,
@@ -282,7 +285,9 @@ const VIEWS = {
 function route() {
   state.cleanup.splice(0).forEach((fn) => fn());
   state.refreshErrors.clear();
-  const name = VIEWS[location.hash.slice(1)] ? location.hash.slice(1) : "assistant";
+  const name = Object.hasOwn(VIEWS, location.hash.slice(1)) ? location.hash.slice(1) : "home";
+  document.body.classList.toggle("at-home", name === "home");
+  document.title = name === "home" ? "Always-on Assistant" : "Examples · Always-on Assistant";
   document.querySelectorAll(".nav a").forEach((a) => {
     const current = a.dataset.view === name;
     a.classList.toggle("active", current);
@@ -363,8 +368,8 @@ function AssistantView(root) {
 
   root.append(
     pageHead(
-      "Assistant",
-      "Keep chatting while research runs. Report sharing requires approval. This demo saves deliveries to a local outbox and sends no email.",
+      "Session lab",
+      "Try a separate conversation with the portfolio, briefing and memory examples. Report sharing requires approval. Deliveries stay in the local outbox.",
     ),
   );
 
@@ -888,7 +893,7 @@ function humanTool(name) {
 
 function PortfolioView(root) {
   const user = state.user;
-  root.append(pageHead("Portfolio", "Hourly checks save findings. Morning reports collect them; urgent alerts have their own delivery. Ask the assistant to check your portfolio or set a report time."));
+  root.append(pageHead("Portfolio", "Hourly checks save findings. Morning reports collect them. Urgent alerts have their own delivery. Use the Session lab to check your portfolio or set a report time."));
   const sourceBody = el("div");
   const scheduleBody = el("div");
   const checksBody = el("div");
@@ -909,14 +914,14 @@ function PortfolioView(root) {
       el("strong", {}, s.kind === "check" ? "Portfolio checks" : "Morning report"),
       el("p", {}, `${s.when} · ${s.time_zone}${s.paused ? " · Paused" : ""}`),
       el("p", { class: "hint" }, `Next: ${fmtTime(s.next_runs[0])}`),
-    )) : el("p", { class: "empty" }, "No recurring checks yet. Ask the assistant to check every hour and set your morning report time."));
+    )) : el("p", { class: "empty" }, "No recurring checks yet. In the Session lab, ask for hourly checks and set a morning report time."));
     fill(checksBody, data.checks.length ? data.checks.map((c) => el("div", { class: "outbox-item" },
       el("div", { class: "row" }, c.execution.starts_at ? badge("Scheduled", "warn") : statusBadge(c.execution.status), c.finding ? badge(c.finding.urgency === "urgent" ? "Urgent finding" : "Routine finding", c.finding.urgency === "urgent" ? "warn" : "") : null, el("span", { class: "hint" }, fmtTime(c.created_at))),
       el("p", { class: "hint" }, executionDetail(c.execution)),
       c.finding ? el("div", {}, el("h3", {}, c.finding.headline), el("p", {}, c.finding.summary)) : el("p", {}, c.execution.status === "RUNNING" ? "No finding has been saved yet." : "This check has no saved finding."),
       c.alert_delivery ? el("p", { class: "hint" }, "Independent alert delivery: ", statusBadge(c.alert_delivery.status), " ", executionDetail(c.alert_delivery), " ", wfLink(c.alert_delivery.workflow_id, "View delivery")) : null,
       wfLink(c.check_id, "View check"),
-    )) : el("p", { class: "empty" }, "No checks yet. Try “Check my portfolio now” in the assistant."));
+    )) : el("p", { class: "empty" }, "No checks yet. Try “Check my portfolio now” in the Session lab."));
     const deliveries = outbox.filter((m) => m.message_id.startsWith("portfolio-"));
     fill(deliveryBody, deliveries.length ? deliveries.map((m) => el("div", { class: "outbox-item" },
       el("p", { class: "hint" }, fmtTime(m.created_at)), el("div", { html: markdown(m.body) }),
@@ -933,7 +938,7 @@ function BriefingsView(root) {
   root.append(
     pageHead(
       "Briefings",
-      "What the assistant has scheduled and saved to the local outbox. To get a briefing, ask the assistant, for example \"Prepare my briefing in 2 minutes\". No external email provider is connected.",
+      "See scheduled work and local deliveries. In the Session lab, try “Prepare my briefing in 2 minutes.” No external email provider is connected.",
     ),
   );
 
@@ -955,7 +960,7 @@ function BriefingsView(root) {
     renderJobs();
   }
   function renderJobs() {
-    if (!jobs.length) return fill(jobsBody, el("div", { class: "empty" }, "Nothing scheduled yet. Ask the assistant for a briefing."));
+    if (!jobs.length) return fill(jobsBody, el("div", { class: "empty" }, "Nothing scheduled yet. Ask for a briefing in the Session lab."));
     fill(jobsBody, 
       el(
         "table",
@@ -1000,7 +1005,7 @@ function BriefingsView(root) {
   async function refreshWeekly() {
     const w = await api(`/api/users/${user}/weekly`);
     if (!w.exists) {
-      return fill(weeklyBody, el("div", { class: "empty" }, "No weekly briefing. Ask the assistant, for example \"Send me my briefing every Monday at 8am\"."));
+      return fill(weeklyBody, el("div", { class: "empty" }, "No weekly briefing. In the Session lab, try “Send me my briefing every Monday at 8am.”"));
     }
     fill(weeklyBody, 
       el(

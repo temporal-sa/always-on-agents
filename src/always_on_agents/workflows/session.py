@@ -41,7 +41,7 @@ What to notice:
 * Long sessions call Continue-As-New and carry a snapshot forward
   (``_snapshot``), so no single run's history grows without bound.
 
-See it happen: recovery drill 5 in the README, or chat in the web UI while
+See it happen: recovery drill 5 in docs/reference.md, or chat in the web UI while
 restarting the worker.
 """
 

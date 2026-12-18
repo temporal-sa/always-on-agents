@@ -1,4 +1,4 @@
-"""Sample inputs standing in for the user's document store and the web."""
+"""Sample inbox, calendar, team chat, documents and web results."""
 
 from __future__ import annotations
 
@@ -41,3 +41,62 @@ def research_sources(question: str) -> list[dict[str, str]]:
             "snippet": "Enterprise tiers were unchanged across the three largest vendors.",
         },
     ]
+
+
+# The connected inbox, calendar and chat start with these facts. Only the
+# source events are fixtures. The agent decides what, if anything, to do.
+CONNECTED_APPS = [
+    {
+        "source": "mail",
+        "sender": "Maya Chen <maya@example.com>",
+        "text": "Procurement needs a warehouse migration vendor by Friday at noon. Northstar is $42k with weekend support. Juniper is $38k, support weekdays only. Can you send me a recommendation?",
+    },
+    {
+        "source": "calendar",
+        "sender": "Calendar",
+        "text": "Friday at 11:00 · Warehouse migration decision with Maya and Dev. Agenda: support coverage and the $45k budget.",
+    },
+    {
+        "source": "chat",
+        "sender": "Dev · #migration",
+        "text": "Operations confirmed that the cutover has to happen on a Saturday. We need someone on call that weekend.",
+    },
+]
+
+SAMPLE_EVENTS = [
+    {
+        "id": "moved",
+        "source": "calendar",
+        "sender": "Calendar",
+        "title": "The decision meeting moved",
+        "text": "Maya moved the warehouse migration decision from Friday at 11:00 to today, 30 minutes from now. The recommendation is needed before the meeting.",
+    },
+    {
+        "id": "quote",
+        "source": "mail",
+        "sender": "Maya Chen <maya@example.com>",
+        "title": "A revised quote arrives",
+        "text": "Juniper just offered guaranteed weekend coverage for $2k extra. The updated total is $40k. Can you revisit the recommendation before we meet?",
+    },
+    {
+        "id": "routine",
+        "source": "chat",
+        "sender": "Kai · #team",
+        "title": "A routine team update",
+        "text": "The weekly team photos are in the shared drive. No action needed.",
+    },
+    {
+        "id": "hiring",
+        "source": "mail",
+        "sender": "Finance <finance@example.com>",
+        "title": "A separate deadline",
+        "text": "The hiring plan for four platform roles expires in an hour. Please confirm whether you have the final headcount figures before you approve anything.",
+    },
+    {
+        "id": "travel",
+        "source": "calendar",
+        "sender": "Calendar",
+        "title": "Travel plans change",
+        "text": "Your flight home on Wednesday now leaves at 16:20, two hours earlier. It overlaps the partner review at 16:00. The review organizer is jo@example.com.",
+    },
+]

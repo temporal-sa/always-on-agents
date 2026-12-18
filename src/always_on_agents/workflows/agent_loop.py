@@ -21,7 +21,7 @@ What to notice:
 * Independent tool calls run in parallel with ``asyncio.gather``. That is safe
   in Workflow code: Temporal's event loop schedules them deterministically.
 
-See it happen: recovery drills 2 and 3 in the README.
+See it happen: recovery drills 2 and 3 in docs/reference.md.
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ with workflow.unsafe.imports_passed_through():
         final_text,
         replayable,
         require_payload_budget,
+        tool_denial,
         tool_result_block,
         tool_uses,
         trim_completed_turns,
@@ -139,8 +140,11 @@ class WorkflowAgentLoop:
             check_stop_reason(response)
             if self._bounded_context:
                 require_payload_budget(response, ACTIVITY_RESULT_BYTES, "Model response")
-            messages.append({"role": "assistant", "content": replayable(response.content)})
-            uses = tool_uses(response.content)
+            assistant = replayable(response.content)
+            messages.append({"role": "assistant", "content": assistant})
+            # Older histories may already contain Activities for a discarded or unadvertised call.
+            enforce_policy = workflow.patched("agent-dispatch-advertised-tools-v1")
+            uses = tool_uses(assistant if enforce_policy else response.content)
             if self._bounded_context and len(uses) > 8:
                 raise ApplicationError(
                     "This sample permits at most 8 tool calls per model response.",
@@ -148,9 +152,8 @@ class WorkflowAgentLoop:
                     non_retryable=True,
                 )
             if not uses:
-                return final_text(response.content)
-            self.tools_called += [u["name"] for u in uses]
-            results = await asyncio.gather(*(self._run_tool(u) for u in uses))
+                return final_text(assistant)
+            results = await asyncio.gather(*(self._run_tool(u, enforce_policy=enforce_policy) for u in uses))
             content = [tool_result_block(r) for r in results]
             if self._drain_joined:
                 # Messages that joined this turn while tools ran.
@@ -160,7 +163,10 @@ class WorkflowAgentLoop:
             messages.append({"role": "user", "content": content})
         raise ApplicationError("Agent exceeded its iteration limit.", type="AgentLoopLimit", non_retryable=True)
 
-    async def _run_tool(self, use: dict[str, Any]) -> ToolResult:
+    async def _run_tool(self, use: dict[str, Any], *, enforce_policy: bool) -> ToolResult:
+        if enforce_policy and (denial := tool_denial(use, self._tools)):
+            return denial
+        self.tools_called.append(use["name"])
         call = ToolCall(
             name=use["name"], input=use["input"], tool_use_id=use["id"], user_id=self._user_id, turn_id=self._turn_id
         )

@@ -17,7 +17,7 @@ Because the proposal is saved first, a database outage costs retries of the
 write, never a second model pass, and the batch ID makes every step safe to
 repeat.
 
-See it happen: recovery drill 4 in the README, or the Memory and Operations
+See it happen: recovery drill 4 in docs/reference.md, or the Memory and Operations
 pages in the web UI.
 """
 

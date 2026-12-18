@@ -1,10 +1,20 @@
 # Always-on agents on Temporal
 
-> A runnable Temporal reference implementation, in Python, of the article's always-on portfolio assistant: hourly checks, saved findings, morning reports, and independent urgent alerts. It runs analysis code in restored workspaces, remembers user preferences, and keeps approvals with the conversation. Holdings, quotes, compute, and email use local example adapters; model interpretation always uses the configured real provider. A separate briefing example compares whole-turn and per-call recovery boundaries.
+> One ongoing personal assistant per owner. Inbox, calendar and chat events, owner requests, scheduled check-ins and research results all enter the same conversation. Run the local recovery exercise without a model key. The interactive worker uses a real provider.
 
 Each entry below names one durable-execution pattern, the Temporal API that implements it, and the file that shows it. The code comments explain the reasoning. Lines tagged `agent(invariant|trade-off|constraint)` state rules that must hold when the code changes.
 
 - [Quickstart](README.md#quickstart): Start the local Temporal server, worker, and browser app. Configure a model provider before running the worker.
+
+## Personal assistant
+
+- [Bring an existing agent](docs/use-a-pattern.md) explains the callback, isolated task queue, incoming events and effect boundaries.
+- [assistant.py](src/always_on_agents/assistant.py) saves each source event before Signal-With-Start. A duplicate repairs a missed wake.
+- [AssistantWorkflow](src/always_on_agents/workflows/assistant.py) serializes the owner's turns, wakes on a signal or timer and rolls over after 50 events.
+- [inbox.py](src/always_on_agents/inbox.py) owns local receipts, schedules, goals, exact draft approvals and standing permissions.
+- [AssistantResearchWorkflow](src/always_on_agents/workflows/assistant_research.py) records the evidence, synthesis and verification separately. It leases a workspace for the archive and returns through the inbox.
+- [Slack setup](docs/slack.md) describes owner DMs and optional read-only channel monitoring.
+- [Reference examples](docs/reference.md) describes the separate Session lab, portfolio, briefing, memory and workspace examples.
 
 ## Scheduling
 
@@ -18,9 +28,9 @@ Each entry below names one durable-execution pattern, the Temporal API that impl
 
 - [workflows/portfolio.py: PortfolioCheckWorkflow](src/always_on_agents/workflows/portfolio.py): Fixed code steps around a recorded model Activity. Claim an exclusive workspace, restore, pin input, calculate, interpret, save a finding, snapshot, release. Cleanup also runs on analysis failure.
 - [activities/portfolio.py](src/always_on_agents/activities/portfolio.py): Input preparation, real-model structured findings, idempotent persistence, and delivery. [agent/portfolio.py](src/always_on_agents/agent/portfolio.py) contains synthetic inputs, calculations, the prompt, and schema.
-- [activities/agent.py: run_briefing_turn](src/always_on_agents/activities/agent.py): Coarse integration. One Activity wraps a whole agent turn, so a retry repeats every model and tool call. Heartbeats run in the background.
+- [activities/agent.py: run_briefing_turn](src/always_on_agents/activities/agent.py): Coarse integration. One Activity wraps a whole agent turn, so a failure before commit can repeat model and tool calls. A committed delivery receipt lets a retry return the original outcome. Heartbeats run in the background.
 - [workflows/agent_loop.py: WorkflowAgentLoop](src/always_on_agents/workflows/agent_loop.py): Fine-grained integration. Workflow code runs the loop, and each model call and tool call is its own Activity, so replay reuses results that were already recorded.
-- [workflows/briefing.py: ResearchWorkflow](src/always_on_agents/workflows/briefing.py) runs a long tool. Briefings collect its result inline. Chat reserves a follow-up turn, runs research on the background queue, and consumes the job ID once on signal. [Walkthrough](README.md#what-wakes-a-conversation)
+- [workflows/briefing.py: ResearchWorkflow](src/always_on_agents/workflows/briefing.py) runs a long tool. Briefings collect its result inline. Chat reserves a follow-up turn, runs research on the background queue, and consumes the job ID once on signal. [Walkthrough](docs/reference.md#what-wakes-a-conversation)
 - [llm.py](src/always_on_agents/llm.py): Model clients for the Claude API and Amazon Bedrock (`AsyncAnthropicBedrockMantle`), selected by `AGENT_MODEL_PROVIDER`. Each uses `max_retries=0`, so Temporal owns retries. Errors become retryable or non-retryable `ApplicationError`, and a rate limit sets `next_retry_delay` from the `retry-after` header.
 - [llm_openai.py](src/always_on_agents/llm_openai.py): OpenAI models through the Responses API, with `store=False`. The adapter translates the Claude-format conversation kept in Workflow state to and from Responses API items, and carries encrypted reasoning items between calls.
 

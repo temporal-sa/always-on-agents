@@ -15,7 +15,7 @@ Which to use: a Standalone Activity for one job at one time (a briefing
 replace things an application would otherwise build itself: a table of due
 jobs, a poller, and the recovery logic for when the poller was down.
 
-See it happen: recovery drill 1 in the README (the worker is stopped through
+See it happen: recovery drill 1 in docs/reference.md (the worker is stopped through
 the due time, and the job still runs once).
 """
 

@@ -1,8 +1,8 @@
 # AGENTS.md
 
 A Temporal reference implementation (Python 3.12, `temporalio` 1.36.1) of an
-always-on portfolio and briefing agent that runs on Claude by default, or on Claude via
-Amazon Bedrock or OpenAI models (`AGENT_MODEL_PROVIDER`). `README.md` maps each article
+personal assistant with portfolio and briefing examples that runs on Claude by default, or on Claude via
+Amazon Bedrock or OpenAI models (`AGENT_MODEL_PROVIDER`). `docs/reference.md` maps each article
 section to the code. This file lists the rules an edit must keep.
 
 ## Check every change
@@ -11,6 +11,7 @@ section to the code. This file lists the rules an edit must keep.
 uv run pytest -q
 uvx ruff@0.14.5 format src tests && uvx ruff@0.14.5 check src tests
 node --check src/always_on_agents/web/static/app.js
+node --check src/always_on_agents/web/static/home.js
 ```
 
 - **pytest** starts a local Temporal dev server. The full suite takes about two minutes.
@@ -43,7 +44,7 @@ node --check src/always_on_agents/web/static/app.js
   - Import application modules inside `workflow.unsafe.imports_passed_through()`.
 - **Every external effect is keyed by an ID derived from durable data** (turn, tool_use, approval, batch or request ID), and `store.py` deduplicates on that key.
   - A random or time-based key makes a retry repeat the effect.
-  - The keys are listed in `README.md` under "Design notes".
+  - The keys are listed under "Design notes" in `README.md` and `docs/reference.md`.
 - **`domain.py` dataclasses are Temporal payloads, serialized to JSON by field name.**
   - Add new fields with defaults.
   - Don't rename or remove fields that running Workflows or Schedules carry.

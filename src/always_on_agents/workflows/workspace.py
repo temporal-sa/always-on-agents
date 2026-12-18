@@ -27,7 +27,7 @@ What to notice:
 * Orphan cleanup covers both directions: VMs claimed by a lease that no longer
   runs, and VMs the provider has that the pool never recorded.
 
-See it happen: recovery drill 6 in the README, or the Workspace page in the web UI.
+See it happen: recovery drill 6 in docs/reference.md, or the Workspace page in the web UI.
 """
 
 from __future__ import annotations

@@ -28,6 +28,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .domain import TurnOutcome
+from .inbox import SCHEMA as INBOX_SCHEMA
+
 # Fault points used by the provider adapters and the recovery drills.
 FAULT_POINTS = (
     "model_call",
@@ -36,6 +39,7 @@ FAULT_POINTS = (
     "save_finding",
     "deliver",
     "after_delivery",
+    "after_assistant_commit",
     "publish_memory",
     "provision_vm",
     "snapshot_workspace",
@@ -71,6 +75,9 @@ CREATE TABLE IF NOT EXISTS reports (
 CREATE TABLE IF NOT EXISTS outbox (
     message_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, channel TEXT NOT NULL,
     body TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS briefing_receipts (
+    message_id TEXT PRIMARY KEY, report_id TEXT, reply TEXT NOT NULL, model_calls INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS operator_alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, subject TEXT NOT NULL,
@@ -112,7 +119,7 @@ class InjectedFault(RuntimeError):
 
 
 class DeliveryRejectedError(ValueError):
-    """An approval expired before a new send, or its key names a different message."""
+    """The approval expired, or the report or delivery key conflicts with this request."""
 
 
 # agent(constraint): workflows/memory.py names this class as a string in its retry policy.
@@ -141,7 +148,7 @@ class AppStore:
         self.db_path = self.data_dir / "agent.db"
         with self._conn() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA)
+            conn.executescript(SCHEMA + INBOX_SCHEMA)
 
     # -- plumbing -----------------------------------------------------------
 
@@ -382,6 +389,17 @@ class AppStore:
 
     def upsert_report(self, report_id: str, user_id: str, title: str, body: str) -> None:
         with self._tx() as conn:
+            report = conn.execute("SELECT user_id FROM reports WHERE report_id = ?", (report_id,)).fetchone()
+            if report and report["user_id"] != user_id:
+                raise DeliveryRejectedError("the report belongs to another user")
+            # A timed-out attempt can still be running after another attempt delivered.
+            sent = conn.execute(
+                "SELECT user_id FROM outbox WHERE message_id = ?", (f"{report_id}:delivery",)
+            ).fetchone()
+            if sent:
+                if sent["user_id"] != user_id:
+                    raise DeliveryRejectedError("the delivery belongs to another user")
+                return
             conn.execute(
                 "INSERT INTO reports (report_id, user_id, title, body, updated_at) VALUES (?, ?, ?, ?, ?)"
                 " ON CONFLICT(report_id) DO UPDATE SET title = excluded.title, body = excluded.body,"
@@ -409,29 +427,68 @@ class AppStore:
             )
             return [dict(r) for r in rows]
 
-    def deliver(self, message_id: str, user_id: str, channel: str, body: str, *, expires_at: str | None = None) -> bool:
-        """Record a message once; reconcile a committed send before checking expiry.
+    def delivered_briefing(self, turn_id: str, user_id: str) -> TurnOutcome | None:
+        """Recover the whole-turn result if the Worker died after the send committed."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT user_id, report_id, reply, model_calls FROM outbox LEFT JOIN briefing_receipts USING (message_id)"
+                " WHERE message_id = ?",
+                (f"{turn_id}:delivery",),
+            ).fetchone()
+        if row is None:
+            return None
+        if row["user_id"] != user_id or row["reply"] is None:
+            raise DeliveryRejectedError("the delivery key has no matching briefing receipt")
+        return TurnOutcome(turn_id, row["report_id"], row["reply"], row["model_calls"], delivered=True)
 
-        An approved send may commit just before its Activity loses the result.
-        A later retry reports that same effect even after the grant expires,
-        but cannot create a new one. The lock covers both checks and the write.
+    def deliver(
+        self,
+        message_id: str,
+        user_id: str,
+        channel: str,
+        body: str,
+        *,
+        expires_at: str | None = None,
+        report_id: str | None = None,
+        model_calls: int | None = None,
+        require_match: bool = False,
+    ) -> bool:
+        """Return True for a new send and False for a duplicate.
+
+        A whole-turn briefing supplies its model call count so we can save a receipt.
+        A Workflow retry already has the exact message in history and requires a match.
+        Approved sends also require a match, even when reconciling after expiry.
         """
         with self._tx() as conn:
-            if expires_at is not None:
-                prior = conn.execute(
-                    "SELECT user_id, channel, body FROM outbox WHERE message_id = ?", (message_id,)
+            reply = body
+            if report_id is not None:
+                report = conn.execute(
+                    "SELECT body FROM reports WHERE report_id = ? AND user_id = ?", (report_id, user_id)
                 ).fetchone()
-                if prior is not None:
-                    if (prior["user_id"], prior["channel"], prior["body"]) != (user_id, channel, body):
-                        raise DeliveryRejectedError("the delivery key already names a different message")
-                    return False
-                if datetime.now(UTC) > datetime.fromisoformat(expires_at):
-                    raise DeliveryRejectedError("the approval expired before the action ran")
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO outbox (message_id, user_id, channel, body, created_at) VALUES (?, ?, ?, ?, ?)",
+                if report is None:
+                    raise DeliveryRejectedError("no matching report for this user")
+                body = f"{body}\n\n{report['body']}"
+            prior = conn.execute(
+                "SELECT user_id, channel, body FROM outbox WHERE message_id = ?", (message_id,)
+            ).fetchone()
+            if prior is not None:
+                if (prior["user_id"], prior["channel"]) != (user_id, channel) or (
+                    (expires_at is not None or require_match) and prior["body"] != body
+                ):
+                    raise DeliveryRejectedError("the delivery key already names a different message")
+                return False
+            if expires_at is not None and datetime.now(UTC) > datetime.fromisoformat(expires_at):
+                raise DeliveryRejectedError("the approval expired before the action ran")
+            conn.execute(
+                "INSERT INTO outbox (message_id, user_id, channel, body, created_at) VALUES (?, ?, ?, ?, ?)",
                 (message_id, user_id, channel, body, now_iso()),
             )
-            return cur.rowcount == 1
+            if model_calls is not None:
+                # agent(invariant): a whole-turn retry must find both the send and its original result, or neither.
+                conn.execute(
+                    "INSERT INTO briefing_receipts VALUES (?, ?, ?, ?)", (message_id, report_id, reply, model_calls)
+                )
+            return True
 
     def outbox(self, user_id: str | None = None) -> list[dict[str, Any]]:
         sql, args = "SELECT * FROM outbox", []
