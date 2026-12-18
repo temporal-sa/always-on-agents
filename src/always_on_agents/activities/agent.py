@@ -23,7 +23,8 @@ import asyncio
 from datetime import timedelta
 
 from temporalio import activity
-from temporalio.client import Client
+from temporalio.client import ActivityFailureError, Client
+from temporalio.exceptions import CancelledError
 from temporalio.service import RPCError, RPCStatusCode
 
 from ..agent.messages import (
@@ -65,8 +66,8 @@ class AgentActivities:
         self._settings = settings
 
     def _tools(self) -> ToolExecutor:
-        # Research jobs run on the same task queue as the turn that started them;
-        # scheduled briefings go to the scheduled queue.
+        # Chat can delegate to the background queue. Briefings collect
+        # research inline on their own queue.
         return ToolExecutor(
             self._store, self._temporal, activity.info().task_queue, self._settings.scheduled_queue, self._settings
         )
@@ -152,6 +153,24 @@ class AgentActivities:
         return await schedule_wakeup(
             self._temporal, wake, timedelta(seconds=delay_seconds), task_queue=self._settings.scheduled_queue
         )
+
+    @activity.defn
+    async def cancel_wakeup(self, timer_id: str) -> bool:
+        """Confirm cancellation before telling the user the reminder is gone."""
+        job = self._temporal.get_activity_handle(f"timer-{timer_id}")
+        try:
+            await job.cancel()
+        except RPCError as err:
+            if err.status != RPCStatusCode.FAILED_PRECONDITION:
+                raise
+            # Already terminal, possibly because our previous attempt succeeded.
+        try:
+            await job.result()
+        except ActivityFailureError as err:
+            if isinstance(err.cause, CancelledError):
+                return True
+            raise
+        return False  # The wake-up won the race.
 
     @activity.defn
     async def wake_session(self, wake: WakeUp) -> str:

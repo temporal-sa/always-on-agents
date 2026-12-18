@@ -71,7 +71,8 @@ periodic heartbeats for a long-running call.
 | What you need | Where to start | What your application supplies |
 |---|---|---|
 | Resume after a recorded model call when a later tool fails | [Workflow agent loop](../src/always_on_agents/workflows/agent_loop.py) and [model and tool Activities](../src/always_on_agents/activities/agent.py) | Model and tool implementations. Each external effect needs a stable operation ID. |
-| Give an existing agent one durable, long-running tool | [Research Workflow](../src/always_on_agents/workflows/briefing.py) and [tool start and result helpers](../src/always_on_agents/agent/tools.py) | The tool's inputs, provider calls, and permission checks. Return a job ID the caller can use to collect the result. |
+| Keep chat available while a helper works | [Research Workflow](../src/always_on_agents/workflows/briefing.py) and [session callbacks](../src/always_on_agents/workflows/session.py) | Reserve a turn before dispatch. Signal the job ID to the originating session, check ownership at lookup, and collect the result once. [Try it with separate workers](../README.md#what-wakes-a-conversation). |
+| Cancel a pending reminder | [Session timer tools](../src/always_on_agents/workflows/session.py) and [wake-up Activities](../src/always_on_agents/activities/agent.py) | Give the delayed job a stable ID. Confirm cancellation with the scheduler before clearing it from the session. |
 | Save findings now and deliver them on a separate schedule | [Portfolio Workflows](../src/always_on_agents/workflows/portfolio.py) and [portfolio Activities](../src/always_on_agents/activities/portfolio.py) | A findings store and a delivery adapter that deduplicates by message ID. |
 
 The [article-to-code map](../README.md#article-to-code) also points to memory

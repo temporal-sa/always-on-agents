@@ -75,6 +75,7 @@ def build_workers(
         agent.prepare_report_share,
         agent.deliver_message,
         agent.schedule_wakeup,
+        agent.cancel_wakeup,
         agent.wake_session,
         agent.record_interaction,
         research.gather_sources,

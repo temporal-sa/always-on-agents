@@ -138,17 +138,14 @@ is plain HTML and JavaScript with no build step. Run it on localhost. The demo
 user field selects local data, and the web app has no sign-in. Set
 `TEMPORAL_UI_URL` if you run the Temporal UI at a different address.
 
-- **Assistant:** chat with a session Workflow. Ask it to do something later
-  ("send me hello in 30 seconds") and it sets a timer: a Standalone Activity
-  with a start delay that wakes the session when it fires. Ask for a briefing
-  now or later and it submits one through the same scheduling helper. Ask for
-  one every week ("every Monday at 8am") and it sets up a Temporal Schedule,
-  which it can also move or cancel. What you tell it feeds memory
-  consolidation. Each message shows whether it started a turn, joined the
-  running one, or was queued. When the agent wants
-  to share a report, an approval card shows the exact parameters, the digest,
-  and a countdown, with Approve and Deny buttons. The chat streams over
-  Server-Sent Events, and each event's id is the session's event number.
+- In **Assistant**, try “Research competitor pricing in the background.” You can
+  keep chatting while the helper works. Its answer comes back to the same
+  conversation. Try “Remind me to check prices in five minutes” followed by
+  “Cancel that reminder.” You can also schedule a one-off briefing or move a
+  recurring one. [See how a conversation wakes up](#what-wakes-a-conversation).
+  Each message shows whether it started a turn, joined one, or went into the
+  queue. Before sharing a report, the assistant asks you to approve the exact
+  content and recipient.
   **Disconnect** and **Reconnect** show the stream picking up from the last
   event you saw, the same way a browser resumes with `Last-Event-ID`. The
   browser keeps an unsent draft and lets you return to a recent session to
@@ -256,11 +253,11 @@ For a concrete starting point in an existing codebase, see
 | Schedule work and delivery independently | Two Schedules: hourly portfolio checks and a daily report in the user's time zone. Both skip overlapping runs, with separate catch-up windows. | `set_portfolio_schedules` in [`scheduling.py`](src/always_on_agents/scheduling.py) |
 | Deliver results when they matter | Save findings first. Urgent alerts start independent delivery Workflows; routine findings wait for a report. Reports use a fixed batch and label alerts that were already delivered. A late alert is suppressed if a report covered it. | [`workflows/portfolio.py`](src/always_on_agents/workflows/portfolio.py), [`activities/portfolio.py`](src/always_on_agents/activities/portfolio.py), `AppStore.deliver_portfolio` |
 | Submit work the same way, now or later | A Standalone Activity with a start delay. Now and later share one path, with no timer table or due-work poller. | [`scheduling.py`](src/always_on_agents/scheduling.py) `schedule_briefing`, [`activities/agent.py`](src/always_on_agents/activities/agent.py) `run_briefing_turn` |
-| | The agent's timer tool: `set_timer` submits a wake-up job through the same helper path; when it fires, it signals the session, and the agent acts on its note. | `schedule_wakeup`, `AgentActivities.wake_session`, `SessionWorkflow._set_timer` |
+| | List or cancel a one-off reminder. The delayed Activity signals the session when due. Only a pending timer can start a turn. | `SessionWorkflow._set_timer`, `_cancel_timer`, `AgentActivities.wake_session` |
 | | A recurring Schedule that starts a Workflow per run. Delivery is its own Activity with its own retries. The assistant sets, moves, and cancels it from chat. | `set_weekly_briefing_schedule`, tools `set_weekly_briefing` / `get_weekly_briefing` / `cancel_weekly_briefing`, [`workflows/briefing.py`](src/always_on_agents/workflows/briefing.py) `BriefingTurnWorkflow` |
 | Choose how much work a retry will repeat | **Coarse:** one Activity wraps a whole turn, and the agent runtime keeps its own loop. | `run_briefing_turn` + [`agent/runtime.py`](src/always_on_agents/agent/runtime.py) |
 | | **Fine-grained:** Workflow code runs the loop, and every model and tool call is an Activity. | [`workflows/agent_loop.py`](src/always_on_agents/workflows/agent_loop.py) `WorkflowAgentLoop` |
-| | **A Workflow implementing a tool:** it returns a job id, and the agent collects the result later. | `ResearchWorkflow`, tools `start_research` / `get_research_result` in [`agent/tools.py`](src/always_on_agents/agent/tools.py) |
+| | A briefing collects research in the current turn. Chat delegates the same work and resumes when the helper signals its job ID. | [`ResearchWorkflow`](src/always_on_agents/workflows/briefing.py), [`SessionWorkflow.research_ready`](src/always_on_agents/workflows/session.py), [research tools](src/always_on_agents/agent/tools.py) |
 | | Separate task queues for interactive, scheduled, and background work. | [`config.py`](src/always_on_agents/config.py), [`worker.py`](src/always_on_agents/worker.py) |
 | Manage the workspace between turns | A hot-pool controller: ready VMs, claims, health checks, orphan cleanup, rate-limited creation, Continue-As-New. | [`workflows/workspace.py`](src/always_on_agents/workflows/workspace.py) `WorkspacePoolWorkflow` |
 | | Portfolio checks claim a workspace exclusively, restore earlier files, run analysis code, save input/calculation/finding files, snapshot, then release. A second check for the same user retries its claim without holding up another workspace. | `PortfolioCheckWorkflow`, `PortfolioActivities.prepare_portfolio_check` |
@@ -277,13 +274,20 @@ It does not depend on the Kit.
 
 ## Architecture
 
+### Scheduled checks and delivery
+
+An hourly Schedule identifies the user. Each check reads the latest quotes and
+published preferences when it runs, then saves those inputs under its check ID.
+If a retry runs after the feed changes, it still analyzes the same snapshot.
+The next check reads the new one.
+
 ```mermaid
 flowchart LR
     chat[Chat] --> session[Session Workflow]
     session --> check[Portfolio check Workflow]
     hourly[Hourly Schedule] --> check
     check --> pool[Workspace pool Workflow]
-    check --> analysis[Restore files → calculate → model → save finding]
+    check --> analysis[Restore files → pin inputs → calculate → model → save finding]
     analysis --> cleanup[Snapshot files → release workspace]
     analysis --> findings[(Saved findings)]
     analysis -->|urgent| delivery[Independent delivery Workflow]
@@ -296,19 +300,57 @@ flowchart LR
     memory --> analysis
 ```
 
-Run `uv run agent-worker` to start the sample's single worker process. It
-creates one Python SDK Worker per task queue and registers both Workflows and
-Activities on each. The three queues show how the application routes
-interactive work, scheduled work, and background maintenance. They share the
-same process and local data directory. The application supplies its agent
-runtime, model clients, storage, compute and delivery adapters, and authorization
-rules.
+The portfolio check releases its workspace after saving the finding and
+snapshotting the files. An interactive workspace stays open between edits.
+If the idle deadline passes during a write, the lease waits for the write to
+finish and starts a fresh idle interval. Explicitly finishing the workspace
+stops new edits and saves the ones it already accepted.
 
-The portfolio check uses fixed Workflow steps around one model call. The
-briefing example remains alongside it to compare a whole turn in one Activity
-with an agent loop that records each model and tool call. `ResearchWorkflow`
-shows a Workflow used as a tool. Runtime-specific checkpoint persistence is
-an alternative discussed in the article, rather than an adapter included here.
+### What wakes a conversation
+
+The session runs one turn at a time. Suppose you ask about competitor pricing
+and then ask for a reminder while the research is still running.
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Chat as Session Workflow
+    participant Helper as Research Workflow
+    participant Timer as Delayed Activity
+    User->>Chat: Research competitor pricing
+    Chat->>Helper: Start job on the background queue
+    Chat-->>User: Research started
+    User->>Chat: Remind me to check prices in five minutes
+    Chat->>Timer: Schedule wake-up
+    Chat-->>User: Reminder set
+    Helper-->>Chat: Signal job ID
+    Chat->>Helper: Collect the result in the next available turn
+    Chat-->>User: Answer with sources
+    alt User cancels before the reminder fires
+        User->>Chat: Cancel that reminder
+        Chat->>Timer: Cancel and confirm the outcome
+        Chat-->>User: Reminder cancelled
+    else Reminder comes due
+        Timer-->>Chat: Signal timer ID
+        Chat-->>User: Reminder
+    end
+```
+
+Before starting the job, the session reserves room for one follow-up turn.
+The first signal for that job queues the turn. The session ignores duplicates.
+If you're deciding whether to share a report, the answer waits until you
+approve, decline, or let the request expire. Only your messages feed memory.
+
+Closing the browser leaves the session running. Explicitly closing the session
+leaves the research result on its Workflow, retrievable by job ID. An uncancelled
+reminder due after the session ends goes to the user's local outbox.
+
+To try this at your own pace, stop the all-queues worker and run
+`uv run agent-worker --queue agent-interactive --queue agent-scheduled`.
+Ask both questions in the same chat. Then start
+`uv run agent-worker --queue agent-background` in another terminal. Watch
+the research finish without sending another message. These commands use
+the default queue names and the same data directory.
 
 ## Layout
 
@@ -612,7 +654,7 @@ Activity more than once, so every side effect carries a key:
 | Sharing a report | the approval ID. A retry can confirm a previously recorded share after the deadline. A new share requires an unexpired approval. |
 | Chat send and source interaction | The client reuses its message ID on retry. Exact retries share an Update ID. The session rejects changed text or delivery mode for a retained message ID. The source record is keyed by session and message ID. |
 | Research job | `research-{turn_id}-{tool_use_id}`. A replayed tool submission returns that job, including once it has ended. |
-| Session wake-up | The session and timer identify one delayed Activity, including when the submission is retried after it finishes. |
+| Session wake-up | Each timer ID names a delayed Activity. Cancellation checks the job's outcome before confirming. A late or repeated signal cannot recreate a removed timer. |
 | VM creation | a request id generated by the pool; the provider deduplicates on it |
 | Workspace ownership | the owner Workflow Run ID fences file operations and cleanup through the local provider |
 | Workspace save | a stable snapshot ID for the owner run |
@@ -646,8 +688,8 @@ rejected safely at execution and needs a fresh request before it can share.
 turns and recent events. The agent loop keeps the current turn's tool calls and
 results together. Payload checks catch oversized inputs and results before they
 can stall the Workflow. Continue-As-New carries the bounded state, including
-pending messages and timers. Accepted user messages still feed the separate
-memory Workflow after their turns leave the recent context window. If a
+pending messages, timers, and research job IDs. Accepted user messages still
+feed the separate memory Workflow after their turns leave the recent context window. If a
 reconnecting client is behind that window, the stream says where retained
 history begins.
 

@@ -110,6 +110,9 @@ async def test_turn_can_call_a_workflow_as_a_tool(client, settings, store, worke
     )
     assert not repeated.is_error and research.id in repeated.content
     assert (await research.describe()).run_id == original.run_id
+    for job_id in (research.id, "research-does-not-exist"):
+        other = await executor.execute(ToolCall("get_research_result", {"job_id": job_id}, "read", "other", "turn"))
+        assert other.is_error and other.content == "Unknown research job."
     report = store.get_report(outcome.turn_id)
     assert report and "## Research" in report["body"]
     await assert_replays(research)

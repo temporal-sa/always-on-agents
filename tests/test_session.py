@@ -7,12 +7,12 @@ import threading
 from datetime import timedelta
 
 import pytest
-from temporalio.client import WorkflowUpdateFailedError
+from temporalio.client import ActivityExecutionStatus, WorkflowUpdateFailedError
 from temporalio.service import RPCError
 
 from always_on_agents import app, scheduling
 from always_on_agents.activities import agent as agent_activities
-from always_on_agents.domain import WakeUp
+from always_on_agents.domain import ResearchOutcome, WakeUp
 from always_on_agents.store import AppStore, InjectedFault
 
 from .conftest import assert_replays, eventually, running_workers
@@ -268,6 +268,93 @@ async def _events_of(client, session_id, kind):
     return [e for e in await app.session_events(client, session_id) if e.kind == kind]
 
 
+@pytest.fixture
+async def paused_research(client, settings, request, monkeypatch):
+    started, finish = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(agent_activities, "CHAT_MEMORY_BATCH_SIZE", 10)
+
+    class GatedResearch(FakeModel):
+        async def complete(self, request):
+            if request.purpose == "research":
+                started.set()
+                await finish.wait()
+            return await super().complete(request)
+
+    sid = request.node.name
+    async with running_workers(client, settings, GatedResearch()):
+        try:
+            await app.start_session(client, settings, sid, sid)
+            await app.send_session_message(client, sid, "m1", "Research competitor pricing.")
+            await asyncio.wait_for(started.wait(), timeout=10)
+            ack = await eventually(lambda: _event(client, sid, "assistant"))
+            (job_id,) = (await app.session_status(client, sid)).pending_research
+            assert job_id in ack.text
+            yield sid, job_id, finish
+        finally:
+            finish.set()
+
+
+async def test_research_waits_behind_approval_without_blocking_chat(client, store, paused_research):
+    sid, job_id, finish = paused_research
+    handle = app.session_handle(client, sid)
+    store.upsert_report("r1", sid, "Weekly briefing", "# Weekly briefing")
+    await handle.signal("research_ready", "unknown-job")
+    await app.send_session_message(client, sid, "m2", "Keep it short.")
+    ack = await _event(client, sid, "assistant")
+    reply = await eventually(lambda: _event(client, sid, "assistant", ack.seq))
+    assert "Keep it short." in reply.text
+    assert not store.ops("tool:get_research_result")
+
+    await app.send_session_message(client, sid, "m3", SHARE)
+    approval = await eventually(lambda: _pending_approval(client, sid))
+    finish.set()
+    ready = await eventually(lambda: _event(client, sid, "research_ready"))
+    assert ready.data["job_id"] == job_id
+    await handle.signal("research_ready", job_id)
+    status = await app.session_status(client, sid)
+    assert status.pending_approvals == [approval] and status.queued_messages == 1
+    assert not status.pending_research
+    await app.decide_approval(client, sid, approval.approval_id, approval.digest, False)
+    denial = await eventually(lambda: _event(client, sid, "assistant", ready.seq))
+    assert "did not share" in denial.text
+    answer = await eventually(lambda: _event(client, sid, "assistant", denial.seq))
+    assert "Two competitors" in answer.text
+    await handle.signal("close")
+    await handle.result()
+    assert len(await _events_of(client, sid, "research_ready")) == 1
+    assert len(store.ops("tool:get_research_result")) == 1
+    assert store.unprocessed_count(sid) == 3  # Only the three messages from the user.
+    await assert_replays(handle)
+
+
+async def test_research_can_finish_after_chat_closes(client, paused_research):
+    sid, job_id, finish = paused_research
+    handle = app.session_handle(client, sid)
+    await handle.signal("close")
+    assert await asyncio.wait_for(handle.result(), timeout=10) == "closed"
+    finish.set()
+    job = client.get_workflow_handle(job_id, result_type=ResearchOutcome)
+    outcome = await asyncio.wait_for(job.result(), timeout=15)
+    assert "Two competitors" in outcome.summary
+    await assert_replays(job)
+
+
+async def test_cancelled_research_releases_its_slot(client, paused_research):
+    sid, job_id, finish = paused_research
+    job = client.get_workflow_handle(job_id)
+    await job.cancel()
+    ready = await eventually(lambda: _event(client, sid, "research_ready"))
+    finish.set()
+    reply = await eventually(lambda: _event(client, sid, "assistant", ready.seq))
+    assert reply.text == "Research failed."
+    assert not (await app.session_status(client, sid)).pending_research
+    handle = app.session_handle(client, sid)
+    await handle.signal("close")
+    await handle.result()
+    await assert_replays(job)
+    await assert_replays(handle)
+
+
 async def test_timer_wakes_the_session_later(client, settings, store, workers):
     await app.start_session(client, settings, "s6", "frank")
     await app.send_session_message(client, "s6", "m1", 'Send me "hello" in 2 seconds')
@@ -288,6 +375,34 @@ async def test_timer_wakes_the_session_later(client, settings, store, workers):
     assert replies[0].startswith("OK, I'll do that")
     assert await _event(client, "s6", "timer_fired")
     assert (await app.session_status(client, "s6")).pending_timers == []
+    activities = agent_activities.AgentActivities(store, FakeModel(), client, settings)
+    assert not await activities.cancel_wakeup(timer_set.data["timer_id"])  # Too late to cancel.
+
+
+async def test_cancel_reminder_survives_restart_and_late_signal(client, settings, store):
+    sid = "cancel-reminder"
+    async with running_workers(client, settings):
+        await app.start_session(client, settings, sid, sid)
+        await app.send_session_message(client, sid, "set", 'Send me "check prices" in 60 seconds')
+        await eventually(lambda: _event(client, sid, "assistant"))
+        (timer,) = (await app.session_status(client, sid)).pending_timers
+
+    async with running_workers(client, settings):
+        await app.send_session_message(client, sid, "cancel", "Cancel that reminder.")
+        event = await eventually(lambda: _event(client, sid, "timer_cancelled"))
+        assert event.data["timer_id"] == timer.timer_id
+        job = client.get_activity_handle(f"timer-{timer.timer_id}")
+        assert (await job.describe()).status == ActivityExecutionStatus.CANCELED
+        activities = agent_activities.AgentActivities(store, FakeModel(), client, settings)
+        assert await activities.cancel_wakeup(timer.timer_id)  # A retry can confirm the original cancellation.
+        handle = app.session_handle(client, sid)
+        await handle.signal("timer_fired", WakeUp(handle.id, sid, timer.timer_id, timer.note))
+        await handle.signal("close")
+        await handle.result()
+        assert not (await app.session_status(client, sid)).pending_timers
+        assert not await _event(client, sid, "timer_fired")
+        assert store.outbox(sid) == []
+        await assert_replays(handle)
 
 
 async def test_timer_after_the_session_ends_goes_to_the_outbox(client, settings, store, workers):

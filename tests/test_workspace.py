@@ -75,7 +75,8 @@ async def test_orphaned_claim_is_reclaimed(client, settings, store, workers):
     await eventually(reclaimed)
 
 
-async def test_finish_waits_for_an_accepted_edit_before_snapshotting(client, settings, store, workers, monkeypatch):
+@pytest.mark.parametrize("finish", [True, False], ids=["explicit-finish", "idle-during-write"])
+async def test_save_waits_for_an_accepted_edit(client, settings, store, workers, monkeypatch, finish):
     started, resume = threading.Event(), threading.Event()
     write_file = AppStore.write_workspace_file
 
@@ -86,23 +87,30 @@ async def test_finish_waits_for_an_accepted_edit_before_snapshotting(client, set
 
     monkeypatch.setattr(AppStore, "write_workspace_file", slow_write)
     await app.ensure_pool(client, settings, FAST)
-    await app.open_workspace(client, settings, "writing", idle_timeout=timedelta(minutes=10))
-    lease = client.get_workflow_handle_for(WorkspaceLeaseWorkflow.run, lease_workflow_id("writing"))
+    workspace = "writing" if finish else "slow-write"
+    await app.open_workspace(client, settings, workspace, idle_timeout=timedelta(seconds=1))
+    lease = client.get_workflow_handle_for(WorkspaceLeaseWorkflow.run, lease_workflow_id(workspace))
     await eventually(lambda: _stage(lease, "active"))
-    write = asyncio.create_task(app.write_workspace_file(client, store, "writing", "notes.md", "accepted edit"))
+    write = asyncio.create_task(app.write_workspace_file(client, store, workspace, "notes.md", "accepted edit"))
     try:
         assert await asyncio.to_thread(started.wait, 5)
-        await lease.signal(WorkspaceLeaseWorkflow.finish)
-        await eventually(lambda: _stage(lease, "saving"))
-        assert store.latest_snapshot("writing") is None
-        with pytest.raises(WorkflowUpdateFailedError):
-            await app.write_workspace_file(client, store, "writing", "late.md", "too late")
+        if finish:
+            await lease.signal(WorkspaceLeaseWorkflow.finish)
+            await eventually(lambda: _stage(lease, "saving"))
+            with pytest.raises(WorkflowUpdateFailedError):
+                await app.write_workspace_file(client, store, workspace, "late.md", "too late")
+        else:
+            await asyncio.sleep(1.2)  # The first idle deadline passes during the write.
+            assert await _stage(lease, "active")
+        assert store.latest_snapshot(workspace) is None
     finally:
         resume.set()
     await write
+    if not finish:
+        assert await _stage(lease, "active")
     result = await lease.result()
     assert result.files_saved == 1
-    assert (store.snapshot_dir("writing", result.snapshot_id) / "notes.md").read_text() == "accepted edit"
+    assert (store.snapshot_dir(workspace, result.snapshot_id) / "notes.md").read_text() == "accepted edit"
     await assert_replays(lease)
 
 

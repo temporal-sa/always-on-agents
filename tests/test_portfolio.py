@@ -312,13 +312,17 @@ async def test_two_schedules_have_independent_policies_and_are_editable(client, 
     assert [s["catchup_seconds"] for s in schedules] == [300, 21600]
     assert schedules[1]["when"] == "Daily at 07:30"
     await app.ensure_pool(client, settings, FAST)
+    # The Schedule carries the user ID. Each occurrence reads the current feed.
+    latest = {**example_snapshot(), "snapshot_id": "after-schedule-creation"}
+    store.set_portfolio_source("scheduled", latest)
     await client.get_schedule_handle(ids[0]).trigger()
 
     async def finding_saved():
         checks = store.portfolio_checks("scheduled")
         return checks if checks and checks[0]["finding"] else None
 
-    await eventually(finding_saved)
+    checks = await eventually(finding_saved)
+    assert checks[0]["context"]["snapshot"] == latest
     await client.get_schedule_handle(ids[1]).trigger()
 
     async def delivered():

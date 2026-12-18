@@ -68,6 +68,8 @@ class ToolCall:
     user_id: str
     turn_id: str
     approval: ApprovalGrant | None = None
+    # Set by the session, never taken from model-supplied tool arguments.
+    reply_to: str = ""
 
 
 @dataclass
@@ -112,10 +114,15 @@ class DeliveryRequest:
 # ---------------------------------------------------------------------------
 
 
+def research_job_id(call: ToolCall) -> str:
+    return f"research-{call.turn_id}-{call.tool_use_id}"
+
+
 @dataclass
 class ResearchInput:
     user_id: str
     question: str
+    reply_to: str = ""
 
 
 @dataclass
@@ -377,6 +384,7 @@ class SessionState:
     turns: int = 0
     timers: list[PendingTimer] = field(default_factory=list)
     message_fingerprints: dict[str, str] = field(default_factory=dict)
+    pending_research: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -425,6 +433,7 @@ class SessionStatus:
     last_seq: int
     closed: bool
     pending_timers: list[PendingTimer] = field(default_factory=list)
+    pending_research: list[str] = field(default_factory=list)
 
 
 # Portfolio work and notification delivery have independent lifetimes.

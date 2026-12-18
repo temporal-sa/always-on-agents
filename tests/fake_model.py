@@ -144,6 +144,19 @@ class FakeModel:
         h = _History(messages, start)
         also = f" Also noted: {' '.join(joined)}" if joined else ""
 
+        if text.startswith("[Research ready] "):
+            if not h.called("get_research_result"):
+                return _tool_calls(
+                    messages, [("get_research_result", {"job_id": text.removeprefix("[Research ready] ")})]
+                )
+            result = h.result_json("get_research_result") or {}
+            return _text(result.get("summary") or f"Research {result.get('status', 'failed')}.")
+        if text.lower().startswith("research "):
+            if not h.called("start_research"):
+                return _tool_calls(messages, [("start_research", {"question": text})])
+            job = h.result_json("start_research") or {}
+            return _text(f"Started {job['job_id']}." if job else "Could not start research.")
+
         if "portfolio" in text.lower():
             lower = text.lower()
             name = (
@@ -173,6 +186,16 @@ class FakeModel:
             note = text.split("Your note to yourself:", 1)[-1].split("\n", 1)[0].strip()
             quoted = re.search(r'"([^"]+)"', note)
             return _text(quoted.group(1) if quoted else f"Reminder: {note}")
+
+        if text == "Cancel that reminder.":
+            if not h.called("list_timers"):
+                return _tool_calls(messages, [("list_timers", {})])
+            timers = h.result_json("list_timers")
+            if len(timers) != 1:
+                return _text("No unique reminder to cancel.")
+            if not h.called("cancel_timer"):
+                return _tool_calls(messages, [("cancel_timer", {"timer_id": timers[0]["timer_id"]})])
+            return _text(h.result("cancel_timer")["content"])
 
         # The recurring weekly briefing.
         weekly = _weekly_request(text)

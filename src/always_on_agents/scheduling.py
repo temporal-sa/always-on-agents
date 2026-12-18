@@ -48,9 +48,6 @@ from .workflows.briefing import BriefingTurnWorkflow
 from .workflows.memory import MemoryConsolidationWorkflow
 from .workflows.portfolio import PortfolioCheckWorkflow, PortfolioSummaryWorkflow
 
-run_briefing_turn = AgentActivities.run_briefing_turn
-wake_session = AgentActivities.wake_session
-
 
 async def schedule_briefing(
     client: Client,
@@ -70,7 +67,7 @@ async def schedule_briefing(
     """
     try:
         await client.start_activity(
-            run_briefing_turn,  # starts the next agent turn
+            AgentActivities.run_briefing_turn,
             args=[user_id],
             id=f"briefing-{user_id}-{due}",
             task_queue=task_queue,
@@ -107,7 +104,7 @@ async def schedule_wakeup(client: Client, wake: WakeUp, delay: timedelta, *, tas
     """
     try:
         await client.start_activity(
-            wake_session,
+            AgentActivities.wake_session,
             args=[wake],
             id=f"timer-{wake.timer_id}",
             task_queue=task_queue,
@@ -140,6 +137,64 @@ def weekly_briefing_schedule_id(user_id: str) -> str:
     return f"weekly-briefing-{user_id}"
 
 
+def _local_time(at: str, time_zone: str) -> tuple[int, int]:
+    match = TIME_OF_DAY.fullmatch(at.strip())
+    if not match:
+        raise ValueError("time must be 24-hour HH:MM, for example 07:30")
+    try:
+        ZoneInfo(time_zone)
+    except (ZoneInfoNotFoundError, ValueError) as err:
+        raise ValueError(f"unknown time zone {time_zone!r}. Use an IANA name like America/New_York.") from err
+    return int(match[1]), int(match[2])
+
+
+async def _set_schedule(client: Client, schedule_id: str, schedule: Schedule) -> str:
+    try:
+        await client.create_schedule(schedule_id, schedule)
+    except ScheduleAlreadyRunningError:
+        await client.get_schedule_handle(schedule_id).update(lambda _: ScheduleUpdate(schedule=schedule))
+    return schedule_id
+
+
+async def _describe_schedule(
+    client: Client, schedule_id: str, *, portfolio_kind: str | None = None
+) -> dict[str, Any] | None:
+    try:
+        desc = await client.get_schedule_handle(schedule_id).describe()
+    except RPCError as err:
+        if err.status == RPCStatusCode.NOT_FOUND:
+            return None
+        raise
+    spec = desc.schedule.spec
+    when = "; ".join(c.comment for c in spec.calendars if c.comment)
+    info = {
+        "schedule_id": desc.id,
+        "time_zone": spec.time_zone_name or "UTC",
+        "next_runs": [t.isoformat() for t in desc.info.next_action_times[:3]],
+        "paused": desc.schedule.state.paused,
+    }
+    if portfolio_kind is None:
+        return {**info, "when": when or None, "runs_so_far": desc.info.num_actions}
+    policy = desc.schedule.policy
+    return {
+        **info,
+        "when": when,
+        "kind": portfolio_kind,
+        "overlap": policy.overlap.name,
+        "catchup_seconds": policy.catchup_window.total_seconds(),
+    }
+
+
+async def _delete_schedule(client: Client, schedule_id: str) -> bool:
+    try:
+        await client.get_schedule_handle(schedule_id).delete()
+    except RPCError as err:
+        if err.status == RPCStatusCode.NOT_FOUND:
+            return False
+        raise
+    return True
+
+
 async def set_weekly_briefing_schedule(
     client: Client,
     user_id: str,
@@ -159,16 +214,15 @@ async def set_weekly_briefing_schedule(
     day = day.strip().lower()[:3]
     if day not in WEEKDAYS:
         raise ValueError(f"day must be one of {', '.join(WEEKDAYS)}")
-    match = TIME_OF_DAY.match(at.strip())
-    if not match:
-        raise ValueError("time must be 24-hour HH:MM, for example 07:30")
-    hour, minute = int(match.group(1)), int(match.group(2))
-    try:
-        ZoneInfo(time_zone)
-    except (ZoneInfoNotFoundError, ValueError) as err:
-        raise ValueError(f"unknown time zone {time_zone!r}; use an IANA name like America/New_York") from err
-
-    schedule_id = weekly_briefing_schedule_id(user_id)
+    hour, minute = _local_time(at, time_zone)
+    calendar = ScheduleCalendarSpec(
+        day_of_week=[ScheduleRange(WEEKDAYS.index(day))],
+        hour=[ScheduleRange(hour)],
+        minute=[ScheduleRange(minute)],
+        # agent(constraint): _describe_schedule reads the calendar comment back.
+        # The server drops the original cron text when it builds calendars.
+        comment=f"{DAY_NAMES[day]}s at {hour:02d}:{minute:02d}",
+    )
     schedule = Schedule(
         action=ScheduleActionStartWorkflow(
             BriefingTurnWorkflow.run,
@@ -176,58 +230,21 @@ async def set_weekly_briefing_schedule(
             id=f"briefing-run-{user_id}",  # Temporal appends the scheduled time
             task_queue=task_queue,
         ),
-        spec=ScheduleSpec(
-            calendars=[
-                ScheduleCalendarSpec(
-                    day_of_week=[ScheduleRange(WEEKDAYS.index(day))],
-                    hour=[ScheduleRange(hour)],
-                    minute=[ScheduleRange(minute)],
-                    # agent(constraint): describe_weekly_briefing reads this comment back. The
-                    # server rewrites cron_expressions into calendars and drops the cron text,
-                    # so don't switch to cron here.
-                    comment=f"{DAY_NAMES[day]}s at {hour:02d}:{minute:02d}",
-                )
-            ],
-            time_zone_name=time_zone,
-        ),
+        spec=ScheduleSpec(calendars=[calendar], time_zone_name=time_zone),
         policy=SchedulePolicy(overlap=ScheduleOverlapPolicy.SKIP),
     )
-    try:
-        await client.create_schedule(schedule_id, schedule)
-    except ScheduleAlreadyRunningError:
-        await client.get_schedule_handle(schedule_id).update(lambda _: ScheduleUpdate(schedule=schedule))
-    return schedule_id
+    return await _set_schedule(client, weekly_briefing_schedule_id(user_id), schedule)
 
 
 async def describe_weekly_briefing(client: Client, user_id: str) -> dict[str, Any] | None:
     """When the user's weekly briefing runs, or None if there isn't one."""
-    try:
-        desc = await client.get_schedule_handle(weekly_briefing_schedule_id(user_id)).describe()
-    except RPCError as err:
-        if err.status == RPCStatusCode.NOT_FOUND:
-            return None
-        raise
-    spec = desc.schedule.spec
-    return {
-        "schedule_id": desc.id,
-        "when": "; ".join(c.comment for c in spec.calendars if c.comment) or None,
-        "time_zone": spec.time_zone_name or "UTC",
-        "next_runs": [t.isoformat() for t in desc.info.next_action_times[:3]],
-        "runs_so_far": desc.info.num_actions,
-        "paused": desc.schedule.state.paused,
-    }
+    return await _describe_schedule(client, weekly_briefing_schedule_id(user_id))
 
 
 async def cancel_weekly_briefing_schedule(client: Client, user_id: str) -> bool:
     """Delete the user's weekly briefing Schedule. Returns False if there was none.
     Past runs, reports, and deliveries are kept."""
-    try:
-        await client.get_schedule_handle(weekly_briefing_schedule_id(user_id)).delete()
-    except RPCError as err:
-        if err.status == RPCStatusCode.NOT_FOUND:
-            return False
-        raise
-    return True
+    return await _delete_schedule(client, weekly_briefing_schedule_id(user_id))
 
 
 async def ensure_nightly_memory_schedule(
@@ -273,14 +290,7 @@ async def set_portfolio_schedules(
     catch up for six hours. These are application policies, not Temporal defaults.
     Two stable Schedule IDs make retrying a partially completed setup safe.
     """
-    match = TIME_OF_DAY.fullmatch(at.strip())
-    if not match:
-        raise ValueError("time must be 24-hour HH:MM, for example 07:30")
-    try:
-        ZoneInfo(time_zone)
-    except (ZoneInfoNotFoundError, ValueError) as err:
-        raise ValueError(f"unknown time zone {time_zone!r}") from err
-    hour, minute = map(int, match.groups())
+    hour, minute = _local_time(at, time_zone)
     entries = [
         (
             "check",
@@ -309,44 +319,19 @@ async def set_portfolio_schedules(
             spec=ScheduleSpec(calendars=[calendar], time_zone_name=time_zone),
             policy=SchedulePolicy(overlap=ScheduleOverlapPolicy.SKIP, catchup_window=catchup),
         )
-        try:
-            await client.create_schedule(schedule_id, schedule)
-        except ScheduleAlreadyRunningError:
-            await client.get_schedule_handle(schedule_id).update(
-                lambda _, schedule=schedule: ScheduleUpdate(schedule=schedule)
-            )
-        ids.append(schedule_id)
+        ids.append(await _set_schedule(client, schedule_id, schedule))
     return ids
 
 
 async def describe_portfolio_schedules(client: Client, user_id: str) -> list[dict[str, Any]]:
     found = []
     for kind in ("check", "morning"):
-        try:
-            desc = await client.get_schedule_handle(f"portfolio-{kind}-{user_id}").describe()
-        except RPCError as err:
-            if err.status == RPCStatusCode.NOT_FOUND:
-                continue
-            raise
-        found.append(
-            {
-                "schedule_id": desc.id,
-                "kind": kind,
-                "when": "; ".join(c.comment for c in desc.schedule.spec.calendars if c.comment),
-                "time_zone": desc.schedule.spec.time_zone_name or "UTC",
-                "next_runs": [t.isoformat() for t in desc.info.next_action_times[:3]],
-                "overlap": desc.schedule.policy.overlap.name,
-                "catchup_seconds": desc.schedule.policy.catchup_window.total_seconds(),
-                "paused": desc.schedule.state.paused,
-            }
-        )
+        info = await _describe_schedule(client, f"portfolio-{kind}-{user_id}", portfolio_kind=kind)
+        if info is not None:
+            found.append(info)
     return found
 
 
 async def cancel_portfolio_schedules(client: Client, user_id: str) -> None:
     for kind in ("check", "morning"):
-        try:
-            await client.get_schedule_handle(f"portfolio-{kind}-{user_id}").delete()
-        except RPCError as err:
-            if err.status != RPCStatusCode.NOT_FOUND:
-                raise
+        await _delete_schedule(client, f"portfolio-{kind}-{user_id}")

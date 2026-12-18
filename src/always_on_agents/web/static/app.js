@@ -8,6 +8,7 @@ const SUGGESTIONS = [
   "Check my portfolio every hour and send a report at 7am America/Los_Angeles",
   "Send my portfolio summary now",
   'Send me "hello" in 30 seconds',
+  "Research competitor pricing in the background",
   "Prepare my briefing in 2 minutes",
   "Send me my briefing every Monday at 8am",
   "Share my latest report with dana@example.com",
@@ -363,7 +364,7 @@ function AssistantView(root) {
   root.append(
     pageHead(
       "Assistant",
-      "Chat with the agent. Messages are accepted right away; sharing a report waits for your approval. This local sample records deliveries in its outbox and sends no email. Closing this page stops no background work.",
+      "Keep chatting while research runs. Report sharing requires approval. This demo saves deliveries to a local outbox and sends no email.",
     ),
   );
 
@@ -381,13 +382,15 @@ function AssistantView(root) {
   const messageHint = el("div", { class: "fine", id: "message-limit" });
   const conn = el("span", { class: "conn" });
   const suggestions = el(
-    "div",
-    { class: "chips" },
-    SUGGESTIONS.map((s) => el("button", { class: "chip", onclick: () => {
-      input.value = s;
+    "select",
+    { "aria-label": "Sample requests", onchange: () => {
+      input.value = suggestions.value;
+      suggestions.selectedIndex = 0;
       saveDraft();
       input.focus();
-    } }, s)),
+    } },
+    el("option", { disabled: true, selected: true }, "Try a sample request…"),
+    SUGGESTIONS.map((text) => el("option", {}, text)),
   );
   const side = el("aside", { class: "stack" });
   root.append(
@@ -423,8 +426,7 @@ function AssistantView(root) {
 
   function renderComposer() {
     const locked = sending || status?.closed === true;
-    input.disabled = mode.disabled = sendBtn.disabled = locked;
-    for (const button of suggestions.querySelectorAll("button")) button.disabled = locked;
+    input.disabled = mode.disabled = sendBtn.disabled = suggestions.disabled = locked;
     const limits = state.config?.message_limits;
     messageHint.textContent = status?.closed ? "Start a new session to send another message."
       : limits ? limits.characters.toLocaleString() + " characters · " + limits.encoded_bytes / 1024 + " KiB encoded limit" : "";
@@ -571,6 +573,12 @@ function AssistantView(root) {
         break;
       case "timer_fired":
         add(sys(`⏰ Timer fired: ${event.text}`));
+        break;
+      case "timer_cancelled":
+        add(sys(`Reminder cancelled: ${event.text}`));
+        break;
+      case "research_ready":
+        add(sys("Research finished. The result is queued for this chat."));
         break;
       case "turn_failed":
         add(sys(`The turn failed: ${event.text}`, "error"));
@@ -776,6 +784,7 @@ function AssistantView(root) {
               !s ? badge("…") : s.closed ? badge("Closed") : s.turn_running ? badge("Turn running", "info", { pulse: true }) : badge("Idle", "ok"),
               s && s.pending_approvals.length ? badge(`${s.pending_approvals.length} awaiting approval`, "warn") : null,
               s && s.queued_messages ? badge(`${s.queued_messages} queued`, "warn") : null,
+              s?.pending_research?.length && !s.closed ? badge(`Research in progress (${s.pending_research.length})`, "info") : null,
               s && s.pending_timers.length ? badge(`${s.pending_timers.length} timer${s.pending_timers.length === 1 ? "" : "s"} pending`, "accent") : null,
             ),
             s && s.pending_timers.length ? el("dt", {}, "Timers") : null,
@@ -834,22 +843,17 @@ function AssistantView(root) {
         )
       : card("Session", el("p", { class: "hint" }, "No session for this user yet."), el("button", { class: "btn primary", onclick: newSession }, "Start a session"));
 
-    fill(side, 
+    fill(side,
       sessionCard,
       card(
         "Things to try",
         el(
           "ul",
           { class: "hint", style: "padding-left:18px; margin:0; display:flex; flex-direction:column; gap:6px" },
-          el("li", {}, 'Ask it to do something later, like "Send me hello in 30 seconds". Its timer is a Standalone Activity with a start delay; when it fires, it wakes this session.'),
-          el("li", {}, "Ask for a briefing now or later. It runs in the background and lands in the outbox (Briefings view)."),
-          el("li", {}, "Ask for a briefing every week, like \"every Monday at 8am Pacific\". It sets up a Temporal Schedule you can move or cancel the same way (Briefings view)."),
-          el("li", {}, "Tell it how you like your briefings. In ", el("a", { href: "#memory" }, "Memory"),
-            ", wait for the preference to be published before requesting a new briefing."),
-          el("li", {}, "Ask it to share your latest report with someone. You get an approval card: approve, deny, or let it expire."),
-          el("li", {}, "While it waits for approval, send another message. It joins the running turn, or queue it instead."),
-          el("li", {}, "Press Disconnect, send nothing, then Reconnect: the stream resumes from the last event you saw."),
-          el("li", {}, "Restart the worker while an approval is pending. The approval is still there."),
+          el("li", {}, "Start research, then send a second request before the answer arrives."),
+          el("li", {}, "Set a reminder, then ask to cancel it."),
+          el("li", {}, "Disconnect while a report share awaits approval. Reconnect to pick up where you left off."),
+          el("li", {}, "Set a weekly briefing and check its next run in ", el("a", { href: "#briefings" }, "Briefings"), "."),
         ),
       ),
     );

@@ -39,7 +39,7 @@ with workflow.unsafe.imports_passed_through():
     )
     from .agent_loop import HEARTBEAT_TIMEOUT, MODEL_RETRY, TOOL_RETRY
     from .briefing import DELIVERY_RETRY
-    from .workspace import PROVIDER_RETRY
+    from .workspace import PROVIDER_RETRY, check_cancellation, finish_cleanup, workspace_cancellation
 
 WORKSPACE_TOOL_RETRY = replace(TOOL_RETRY, non_retryable_error_types=["StaleWorkspaceLeaseError"])
 
@@ -89,11 +89,7 @@ class PortfolioCheckWorkflow:
         check_id = workflow.info().workflow_id
         fenced = workflow.patched("portfolio-fenced-workspace-cleanup")
         owner_run_id = workflow.info().run_id if fenced else ""
-        cancel_activity = (
-            workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED
-            if fenced
-            else workflow.ActivityCancellationType.TRY_CANCEL
-        )
+        cancel_activity = workspace_cancellation(owner_run_id)
         workspace_id = "portfolio-" + hashlib.sha256(request.user_id.encode()).hexdigest()[:20]
         self._stage = "claiming workspace"
         self._vm_id = await workflow.execute_activity_method(
@@ -107,8 +103,7 @@ class PortfolioCheckWorkflow:
         delivery_id = ""
         cleanup_required = True
         try:
-            if fenced and workflow.cancellation_reason() is not None:
-                raise asyncio.CancelledError
+            check_cancellation(owner_run_id)
             self._stage = "restoring files"
             await workflow.execute_activity_method(
                 WorkspaceActivities.restore_workspace,
@@ -117,8 +112,7 @@ class PortfolioCheckWorkflow:
                 cancellation_type=cancel_activity,
                 retry_policy=PROVIDER_RETRY,
             )
-            if fenced and workflow.cancellation_reason() is not None:
-                raise asyncio.CancelledError
+            check_cancellation(owner_run_id)
             self._stage = "preparing inputs"
             context = await workflow.execute_activity_method(
                 PortfolioActivities.prepare_portfolio_check,
@@ -127,8 +121,7 @@ class PortfolioCheckWorkflow:
                 cancellation_type=cancel_activity,
                 retry_policy=WORKSPACE_TOOL_RETRY if fenced else TOOL_RETRY,
             )
-            if fenced and workflow.cancellation_reason() is not None:
-                raise asyncio.CancelledError
+            check_cancellation(owner_run_id)
             self._stage = "analyzing portfolio"
             finding = await workflow.execute_activity_method(
                 PortfolioActivities.assess_portfolio,
@@ -143,8 +136,7 @@ class PortfolioCheckWorkflow:
                 heartbeat_timeout=HEARTBEAT_TIMEOUT,
                 retry_policy=MODEL_RETRY,
             )
-            if fenced and workflow.cancellation_reason() is not None:
-                raise asyncio.CancelledError
+            check_cancellation(owner_run_id)
             self._stage = "saving finding"
             check = await workflow.execute_activity_method(
                 PortfolioActivities.save_portfolio_finding,
@@ -153,8 +145,7 @@ class PortfolioCheckWorkflow:
                 cancellation_type=cancel_activity,
                 retry_policy=WORKSPACE_TOOL_RETRY if fenced else TOOL_RETRY,
             )
-            if fenced and workflow.cancellation_reason() is not None:
-                raise asyncio.CancelledError
+            check_cancellation(owner_run_id)
             if check["finding"]["urgency"] == "urgent":
                 self._stage = "handing off urgent alert"
                 delivery_id = await start_delivery(
@@ -174,26 +165,10 @@ class PortfolioCheckWorkflow:
         finally:
             # Do not release compute while its only copy of the files is local.
             # This step also runs when analysis exhausts its retry policy.
-            if fenced and cleanup_required:
-                cleanup = asyncio.create_task(self._save_and_release(request, workspace_id, owner_run_id))
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    if workflow.cancellation_reason() is not None:
-                        await asyncio.shield(cleanup)
-                    raise
-            elif not fenced:
-                self._stage = "saving files"
-                await workflow.execute_activity_method(
-                    WorkspaceActivities.snapshot_workspace,
-                    SnapshotRequest(workspace_id, self._vm_id, f"snapshot-{workflow.info().run_id}"),
-                    start_to_close_timeout=timedelta(minutes=2),
-                    retry_policy=PROVIDER_RETRY,
-                )
-                await workflow.get_external_workflow_handle(request.pool_workflow_id).signal(
-                    "release",
-                    ReleaseRequest(workspace_id, self._vm_id, check_id),
-                )
+            if not fenced:
+                await self._save_and_release(request, workspace_id, owner_run_id)
+            elif cleanup_required:
+                await finish_cleanup(self._save_and_release(request, workspace_id, owner_run_id))
         self._stage = "done"
         return PortfolioCheckOutcome(check_id, check["finding"]["urgency"], delivery_id)
 
@@ -201,9 +176,9 @@ class PortfolioCheckWorkflow:
         self._stage = "saving files"
         await workflow.execute_activity_method(
             WorkspaceActivities.snapshot_workspace,
-            SnapshotRequest(workspace_id, self._vm_id, f"snapshot-{owner_run_id}", owner_run_id),
+            SnapshotRequest(workspace_id, self._vm_id, f"snapshot-{workflow.info().run_id}", owner_run_id),
             start_to_close_timeout=timedelta(minutes=2),
-            cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+            cancellation_type=workspace_cancellation(owner_run_id),
             retry_policy=PROVIDER_RETRY,
         )
         await workflow.get_external_workflow_handle(request.pool_workflow_id).signal(
