@@ -20,11 +20,15 @@ agent = "always_on_agents.cli:main"
 agent-worker = "always_on_agents.worker:main"
 agent-web = "always_on_agents.web.server:main"
 agent-slack = "always_on_agents.slack_bot:main"
+agent-google = "always_on_agents.google_sync:main"
 
 [project.optional-dependencies]
 slack = ["slack-sdk>=3.39,<4"]
 bedrock = [
     "anthropic[bedrock]>=2.12.0",
+]
+google = [
+    "google-auth-oauthlib>=1.2,<2",
 ]
 
 [project.urls]

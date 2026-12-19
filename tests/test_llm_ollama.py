@@ -280,3 +280,27 @@ async def test_inbound_draft_constrained_to_sender():
     result = await call(handle, turn)
     plan = json.loads(result.content[0]["text"])
     assert plan["action"] == "draft" and plan["recipient"] == "team@example.com"
+
+
+@pytest.mark.parametrize("kind", ["meeting", "mail"])
+async def test_selected_source_gets_one_focused_model_call(kind):
+    selected = {"kind": kind, "id": "sample:1", "title": "Review"}
+    if kind == "mail":
+        selected["sender"] = "Team <team@example.com>"
+    turn = personal("prep", text="Prepare a brief", organizer={"selected": selected})
+    calls = []
+
+    def handle(req):
+        payload = json.loads(req.content)
+        calls.append(payload)
+        assert json.loads(payload["messages"][1]["content"])["organizer"]["selected"] == selected
+        assert "format" not in payload
+        return reply("Confirm the review date with Lee.")
+
+    result = await call(handle, turn)
+    plan = json.loads(result.content[0]["text"])
+    assert len(calls) == 1 and plan["attention"] == "notify"
+    if kind == "mail":
+        assert plan["action"] == "draft" and plan["recipient"] == "team@example.com"
+    else:
+        assert plan["action"] == "none" and "Lee" in plan["reply"]

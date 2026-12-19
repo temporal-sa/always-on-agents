@@ -9,7 +9,7 @@ from temporalio import activity
 
 from .. import transcript
 from ..agent.assistant_state import next_morning, validate_schedule
-from ..agent.personal import RunTurn, validate_plan
+from ..agent.personal import RunTurn, preparation, validate_plan
 from ..store import AppStore
 from .heartbeat import heartbeating
 
@@ -38,7 +38,10 @@ class AssistantActivities:
             )
             if inputs is None:
                 return None
-            return validate_plan(await self.run_turn(inputs))
+            plan = validate_plan(await self.run_turn(inputs))
+            if event["source"] == "prep":
+                return preparation(plan, inputs["organizer"]["selected"])
+            return plan
 
     @activity.defn
     async def record_turn(self, user: str, event: dict | None, changes: dict[str, dict]) -> None:

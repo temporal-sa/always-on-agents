@@ -181,6 +181,12 @@ For a new expensive tool, follow [the helper Workflow](../src/always_on_agents/w
 
 ## Connect real tools
 
+The working [Google connector](google.md) is one pattern for a read-only tool. Follow a moved meeting from [sync_once](../src/always_on_agents/google_sync.py) to [context_for](../src/always_on_agents/transcript.py) and the [owner's agenda](../src/always_on_agents/agent/agenda.py). The connector saves the latest snapshot and a pending notification together. It retries a missed acknowledgement with the same event ID. A Signal carries opaque references and a summary. The agent Activity reads the current records when the worker is ready. No OAuth token enters the Workflow.
+
+To adapt this for another calendar, map timed events to UTC start and end instants and give each occurrence a stable ID. Keep transparent events visible and mark them free. If the source returns an incomplete calendar, suppress free-time suggestions. Supply the owner's time zone for working hours. This example uses weekdays from 9 a.m. to 5 p.m. and displays the results in browser time.
+
+An explicit meeting or email selection reaches your turn as `source="prep"`. Read `context["organizer"]["selected"]`. Return a brief or propose a draft to that sender. Owner edits and hand-typed drafts skip inference. The [organizer tests](../tests/test_organizer.py) change a task during inference, restart the worker and try to approve an outdated draft.
+
 **Inbound events.** Verify the provider's signature or OAuth subscription at your boundary. Map the authenticated subscription to the owner on the server. Fetch the changed record with a read-only client. For a calendar, use an event ID plus revision so an edit is a new occurrence. For a mailbox, use a stable message ID. Hash opaque provider keys to fit the allowed ID alphabet.
 
 ```python

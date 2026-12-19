@@ -96,7 +96,13 @@ class AssistantWorkflow:
 
             # A correction or pause can invalidate a reminder while the model runs.
             event = self.queue[0]
-            question = await self._turn(event)
+            if event["source"] == "compose":
+                # A typed draft already has exact content. Publish it in sequence with model turns.
+                if not self.conversation.has_older_receipts or not await self._receipt(event["id"]):
+                    await self._publish(event, event.pop("plan"))
+                question = ""
+            else:
+                question = await self._turn(event)
             if question:
                 await self._start_research(event["id"], question, background, pool_id)
             self.conversation.complete()
@@ -134,6 +140,7 @@ class AssistantWorkflow:
 
     async def _turn(self, event: dict) -> str:
         self.stopped = False
+        versions = {g["id"]: g.get("version", 0) for g in self.owner.profile["goals"]}
         self.active_turn = workflow.start_activity_method(
             AssistantActivities.run_assistant_turn,
             args=[self.user, event, self.owner.profile],
@@ -166,16 +173,23 @@ class AssistantWorkflow:
         if plan is None:
             return ""  # A delayed Signal repeated an already archived event.
 
+        await self._publish(event, plan, failed, versions)
+        if event["source"] == "user" and event["status"] == "done":
+            return plan["research"]
+        return ""
+
+    async def _publish(self, event: dict, plan: dict, failed: bool = False, versions: dict | None = None) -> None:
         async with self.commit:
             try:
+                if versions is not None and plan.get("goal_action") in ("pause", "done", "update"):
+                    current = next((g for g in self.owner.profile["goals"] if g["id"] == plan["goal_id"]), None)
+                    if current and current.get("version", 0) != versions.get(current["id"]):
+                        raise ValueError("The task changed while I was working. I kept your latest edit.")
                 changes = self.owner.finish(event, plan, workflow.now(), failed=failed)
             except ValueError as error:
                 failure = {"reply": str(error), "attention": "notify"}
                 changes = self.owner.finish(event, failure, workflow.now(), failed=True)
             await self._record(event, changes)
-        if event["source"] == "user" and event["status"] == "done":
-            return plan["research"]
-        return ""
 
     # -- Intake ---------------------------------------------------------------
 
@@ -251,6 +265,26 @@ class AssistantWorkflow:
             self.owner.pause_goal(goal_id)
         except ValueError as error:
             raise ApplicationError(str(error)) from None
+
+    @workflow.update
+    async def organize(self, change: dict) -> None:
+        await self._ready()
+        async with self.commit:
+            try:
+                self.owner.organize(change, workflow.now())
+            except ValueError as error:
+                raise ApplicationError(str(error)) from None
+
+    @workflow.update
+    async def edit_draft(self, key: str, digest: str, recipient: str, body: str) -> str:
+        await self._ready()
+        async with self.commit:
+            try:
+                changes = self.owner.edit_draft(key, digest, recipient, body, workflow.now())
+            except ValueError as error:
+                raise ApplicationError(str(error)) from None
+            await self._record(None, changes)
+            return "pending"
 
     @workflow.update
     async def review(self, key: str, digest: str, approve: bool) -> str:

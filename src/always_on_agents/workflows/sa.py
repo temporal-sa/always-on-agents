@@ -181,7 +181,11 @@ class WorkloadWorkflow:
             "research": research,
             "draft": draft if draft and draft["author"] == viewer and not self._needs_draft(viewer) else None,
             "answers": [
-                a["ref"] for a in self.state.answers if a["viewer"] == viewer and a["revision"] == self.state.revision
+                a["ref"]
+                for a in self.state.answers
+                if a["viewer"] == viewer
+                and a["revision"] == self.state.revision
+                and (not a.get("follow_up") or viewer == view["current_sa"])
             ],
             "notifications": self._notifications(viewer, view["current_sa"]),
             "busy": self.busy or self.changed,
@@ -254,11 +258,15 @@ class WorkloadWorkflow:
         return draft["status"]
 
     @workflow.update
-    async def ask(self, viewer: str, question_ref: str) -> None:
+    async def ask(self, viewer: str, question_ref: str, follow_up: bool = False) -> None:
         async with self.chat_lock:
             if not self.book.can_read(viewer):
                 raise ApplicationError("Access changed. Refresh the account.")
             revision = self.state.revision
+            if follow_up:
+                self._authorize(viewer)
+                if any(a.get("follow_up") == question_ref and a["revision"] == revision for a in self.state.answers):
+                    return
             try:
                 ref = await workflow.execute_activity_method(
                     SAActivities.answer,
@@ -274,6 +282,9 @@ class WorkloadWorkflow:
             if revision != self.state.revision or not self.book.can_read(viewer):
                 raise ApplicationError("The evidence changed. Ask again against the current record.")
             item = {"viewer": viewer, "revision": revision, "ref": ref}
+            if follow_up:
+                self._authorize(viewer)
+                item["follow_up"] = question_ref
             self.state.answers = [*self.state.answers, item][-24:]
 
     @workflow.update

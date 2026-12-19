@@ -2,6 +2,7 @@ import {
   providers, state, fill, el, api, toast, every, onCleanup,
   fmtTime, wfLink, markdown,
 } from "./ui.js";
+import { Organizer } from "./organizer.js";
 
 // One durable conversation per demo user. The server owns the work and its
 // decisions. Browser state is limited to navigation, selection and drafts.
@@ -15,6 +16,7 @@ const suggestions = [
 const labels = {
   user: "You", mail: "Inbox", calendar: "Calendar", chat: "Chat", slack: "Slack",
   morning: "Morning briefing", follow_up: "Follow-up", research: "Research", start: "Getting started",
+  prep: "Preparation", compose: "Compose",
 };
 const permissions = { ask: "Ask first", allow: "Always allow", block: "Always block" };
 const purposes = {
@@ -64,7 +66,7 @@ export function HomeView(root) {
   const draftKey = "aoa.home.draft." + user;
   const draft = JSON.parse(sessionStorage.getItem(draftKey) || "{}");
   const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  let data, disposed = false, sending = false, requestNo = 0, tab = "Activity";
+  let data, disposed = false, sending = false, requestNo = 0, tab = "Today";
   const button = (cls, title, click, ...children) => el("button", {
     class: cls, type: "button", title, "aria-label": title, onclick: click,
   }, ...children);
@@ -78,25 +80,32 @@ export function HomeView(root) {
   const routine = el("div", { class: "home-routine" });
   const reviewJump = button("home-review-jump", "Review pending requests", jumpToReview);
   const status = el("span", { class: "home-status", role: "status" }, "Loading conversation…");
-  const detailsToggle = button("home-plain home-mobile", "Show activity", () => showDetails(!home.classList.contains("details")));
+  const detailsToggle = button("home-plain home-mobile", "Show today", () => showDetails(!home.classList.contains("details")));
   const dialog = el("dialog", { class: "home-dialog", "aria-labelledby": "home-dialog-title" });
   const closeDialog = () => dialog.close();
   dialog.addEventListener("click", (e) => { if (e.target === dialog) closeDialog(); });
+  const organizer = Organizer({ button, icon, muted, dialog, openDialog, post, setTab, showDetails, jumpToReview, localZone });
 
   function openDialog(title, ...children) {
     fill(dialog, el("div", { class: "home-dialog-body" },
       el("div", { class: "home-between" }, el("h2", { id: "home-dialog-title" }, title),
         button("home-plain", "Close", closeDialog, icon("close"))), children));
     if (!dialog.open) dialog.showModal();
+    dialog.scrollTop = 0;
+    dialog.querySelector("[autofocus]")?.focus();
   }
 
   function showDetails(open) {
     home.classList.toggle("details", open);
-    const text = open ? "Conversation" : "Activity";
+    updateToggle(open);
+    if (!open && data) requestAnimationFrame(() => { log.scrollTop = feed.classList.contains("is-empty") ? 0 : log.scrollHeight; });
+  }
+
+  function updateToggle(open) {
+    const text = open ? "Conversation" : tab;
     detailsToggle.setAttribute("aria-label", "Show " + text.toLowerCase());
     detailsToggle.setAttribute("aria-expanded", String(open));
     fill(detailsToggle, icon(open ? "chat" : "activity"), text);
-    if (!open && data) requestAnimationFrame(() => { log.scrollTop = feed.classList.contains("is-empty") ? 0 : log.scrollHeight; });
   }
 
   function examples() {
@@ -179,6 +188,7 @@ export function HomeView(root) {
     el("div", { class: "home-compose-note" }, status, el("span", {}, "Email stays in the local outbox.")));
   const side = el("aside", { class: "home-side", "aria-label": "Background work" }, routine, sideTabs, sideBody,
     el("div", { class: "home-side-foot" },
+      el("a", { href: "/guide/google", target: "_blank", rel: "noopener" }, "Google setup ↗"),
       button("home-plain", "Slack setup", slackDialog, icon("slack", 16), "Slack setup"),
       el("span", { class: "home-workflow" })));
   home.append(header, el("section", { class: "home-conversation", "aria-label": "Personal assistant" }, log, composer), side, dialog);
@@ -238,7 +248,7 @@ export function HomeView(root) {
     try {
       const result = await api(url + path, { method: "POST", body });
       if (disposed) return false;
-      if (path === "/events" && result.inserted === null) {
+      if (result?.inserted === null) {
         toast("Temporal received the message. Waiting for a worker.");
       } else {
         refresh().catch(() => toast("Saved. Waiting for the latest activity.", "bad"));
@@ -246,7 +256,9 @@ export function HomeView(root) {
       return result;
     } catch (err) {
       if (dialog.open && dialog.contains(control)) {
-        dialog.firstChild.append(el("div", { class: "home-error", role: "alert" }, err.message));
+        const alert = el("div", { class: "home-error", role: "alert" }, err.message);
+        dialog.firstChild.append(alert);
+        alert.scrollIntoView({ block: "nearest" });
       } else if (!disposed) toast(err.message, "bad");
       return false;
     } finally {
@@ -263,12 +275,15 @@ export function HomeView(root) {
 
   function welcome() {
     const starting = data.timeline.some((e) => e.source === "start" && e.status === "queued");
+    const synced = data.organizer?.synced_at;
     return el("div", { class: "home-welcome" },
       el("img", { src: "dawn.svg", alt: "", width: 190, height: 90 }),
       el("h1", {}, starting ? "Your first briefing is queued" : "What should I keep an eye on?"),
-      el("p", {}, data.enabled ? "You can keep chatting while I review your sample inbox, calendar and team chat."
+      el("p", {}, synced ? "Google is connected in read-only mode. Open Today to review messages, prepare for meetings and add tasks."
+        : data.enabled ? "You can keep chatting while I review your sample inbox, calendar and team chat."
         : "Connect a sample inbox, calendar and team chat for a first briefing, or give me a task directly."),
-      !data.enabled && button("home-primary", "Connect sample apps", setupDialog, "Connect sample apps", icon("next", 16)),
+      !data.enabled && (synced ? button("home-primary", "Morning briefing", setupDialog, "Set up morning briefing", icon("next", 16))
+        : button("home-primary", "Connect sample apps", setupDialog, "Connect sample apps", icon("next", 16))),
       suggestionList());
   }
 
@@ -278,15 +293,16 @@ export function HomeView(root) {
     const actions = el("div", { class: "home-controls" });
     async function decide(approve) {
       const [yes, no] = actions.children;
-      yes.disabled = no.disabled = true;
+      for (const action of actions.children) action.disabled = true;
       const ok = await post("/review", { event_id: event.id, digest: card.digest, approve }, approve ? yes : no);
       if (ok) fill(actions, muted("Recording decision…"));
-      else yes.disabled = no.disabled = false;
+      else for (const action of actions.children) action.disabled = false;
     }
     if (card.status === "pending") {
       actions.append(button("home-primary", rule ? "Confirm permission" : "Approve", () => decide(true),
         icon("check", 16), rule ? "Confirm permission" : "Approve"),
       button("home-secondary", "Deny", () => decide(false), "Deny"));
+      if (!rule) actions.append(button("home-secondary", "Edit draft", () => organizer.compose(event), "Edit draft"));
     }
     return el("section", { class: "home-decision", "data-review": card.status, tabindex: "-1" },
       el("div", { class: "home-between" },
@@ -327,15 +343,17 @@ export function HomeView(root) {
 
   function conversationItem(event) {
     const mine = event.source === "user";
-    const showReply = mine || event.attention === "notify" || event.card;
+    const showReply = mine || ["prep", "compose"].includes(event.source) || event.attention === "notify" || event.card;
     if (!showReply) return null;
     const userText = mine && el("div", { class: "home-request" }, el("div", {}, event.text), stamp(event.created_at));
     const reply = event.reply || (event.status === "failed" ? "This request failed. See Activity for details." : "");
-    const source = mine ? "Assistant" : [...new Set([labels[event.source], event.sender].filter(Boolean))].join(" · ");
+    const source = mine ? "Assistant" : event.source === "compose" ? "Local draft" : event.source === "prep" ? event.sender
+      : [...new Set([labels[event.source], event.sender].filter(Boolean))].join(" · ");
     return el("article", { class: "home-turn", "data-event": event.id }, userText,
       (reply || event.card || event.status === "queued") && el("div", { class: "home-answer" },
         el("span", { class: "home-mark" }, icon("sunrise", 18)),
         el("div", {}, el("div", { class: "home-origin" }, source, !mine && stamp(event.created_at)),
+          event.source === "follow_up" && el("strong", {}, event.text),
           event.status === "queued" && !reply ? muted("Waiting for a response…") : null,
           reply && el("div", { class: "md", html: markdown(reply) }),
           event.source === "research" && event.status === "done" &&
@@ -388,12 +406,17 @@ export function HomeView(root) {
       }, control);
       if (ok) closeDialog();
     }
-    openDialog("Morning briefing", muted("Start with sample inbox, calendar and chat updates. The assistant can then prepare a briefing each morning, even when this tab is closed."),
+    const synced = data.organizer?.synced_at;
+    openDialog("Morning briefing", muted(synced
+      ? "Prepare a brief from the latest read-only Google snapshot each morning, even when this tab is closed."
+      : "Start with sample inbox, calendar and chat updates. The assistant can then prepare a briefing each morning, even when this tab is closed."),
       el("form", { onsubmit: (e) => { e.preventDefault(); saveRoutine(true, save); } },
         el("label", {}, "Daily at", time), el("label", {}, "Time zone", zone),
-        data.enabled && muted("Disconnecting the samples also stops the morning briefing. Your conversation stays here."),
+        data.enabled && muted(synced ? "Stopping the briefing leaves the Google connection running."
+          : "Disconnecting the samples also stops the morning briefing. Your conversation stays here."),
         el("div", { class: "home-controls" }, save,
-          data.enabled && button("home-secondary", "Disconnect sample apps", (e) => saveRoutine(false, e.currentTarget), "Disconnect samples"))));
+          data.enabled && button("home-secondary", synced ? "Stop briefing" : "Disconnect sample apps",
+            (e) => saveRoutine(false, e.currentTarget), synced ? "Stop briefing" : "Disconnect samples"))));
   }
 
   function slackDialog() {
@@ -501,17 +524,6 @@ export function HomeView(root) {
     ];
   }
 
-  function goals() {
-    return [el("h3", {}, "Goals"), muted("Track work that continues between messages."),
-      button("home-secondary", "Add a goal", () => suggest(suggestions[0][2]), icon("add", 16), "Add a goal"),
-      data.goals.map((goal) => el("article", { class: "home-row" },
-        el("div", { class: "home-between" }, el("strong", {}, goal.title), el("span", { class: "home-state" }, goal.status)),
-        muted(goal.next_step),
-        goal.status === "active" && goal.wake_at && el("div", { class: "home-row-title" }, icon("clock", 15), stamp(goal.wake_at)),
-        goal.status === "active" && button("home-secondary", "Pause " + goal.title,
-          (e) => post("/goals/" + encodeURIComponent(goal.id) + "/pause", undefined, e.currentTarget), "Pause")))];
-  }
-
   function rules() {
     return [el("h3", {}, "Email permissions"),
       muted("The assistant asks before sending by default. Confirm changes in the conversation."),
@@ -522,21 +534,29 @@ export function HomeView(root) {
           const verb = { ask: "Ask first before sending", allow: "Always allow", block: "Always block" }[mode];
           return button("home-secondary", permissions[mode] + " for " + rule.recipient,
             () => suggest(verb + " email to " + rule.recipient), permissions[mode]);
-        }))))];
+        })))),
+      el("h3", { class: "home-preferences" }, "Saved preferences"),
+      muted("Tell the assistant what to remember in chat. Removing a preference keeps your chat history."),
+      data.preferences.map((value) => el("div", { class: "home-row" }, value,
+        button("home-secondary", "Forget " + value, (e) =>
+          post("/organize", { action: "forget", value }, e.currentTarget), "Forget")))];
   }
 
   function setTab(next) {
     const changed = tab !== next;
     const expanded = new Set([...sideBody.querySelectorAll("details[open]")].map((d) => d.dataset.key));
     tab = next;
+    if (changed) updateToggle(home.classList.contains("details"));
     for (const child of sideTabs.children) child.setAttribute("aria-pressed", String(child.textContent === tab));
     if (!data) return;
     const oldScroll = sideBody.scrollTop;
-    fill(sideBody, { Activity: activity, Goals: goals, Permissions: rules }[tab]());
+    const searchFocused = sideBody.contains(document.activeElement) && document.activeElement.type === "search";
+    fill(sideBody, { Today: organizer.today, Goals: organizer.goals, Activity: activity, Permissions: rules }[tab](data));
+    if (searchFocused) sideBody.querySelector('input[type="search"]')?.focus({ preventScroll: true });
     for (const item of sideBody.querySelectorAll("details")) item.open = expanded.has(item.dataset.key);
     sideBody.scrollTop = changed ? 0 : oldScroll;
   }
-  for (const label of ["Activity", "Goals", "Permissions"]) {
+  for (const label of ["Today", "Goals", "Activity", "Permissions"]) {
     sideTabs.append(button("home-tab", label, () => setTab(label), label));
   }
 
@@ -549,7 +569,8 @@ export function HomeView(root) {
     if (data.interruptible_id !== previous?.interruptible_id) {
       fill(sendControls, data.interruptible_id ? stopButton(data.interruptible_id) : null, send);
     }
-    if (data.enabled !== previous?.enabled || JSON.stringify(data.timeline) !== JSON.stringify(previous?.timeline)) renderConversation(previous);
+    if (data.enabled !== previous?.enabled || Boolean(data.organizer?.synced_at) !== Boolean(previous?.organizer?.synced_at)
+      || JSON.stringify(data.timeline) !== JSON.stringify(previous?.timeline)) renderConversation(previous);
     if (JSON.stringify(data) === JSON.stringify(previous)) return;
     fill(routine, button("home-routine-button", "Morning briefing", setupDialog, icon("sunrise", 22),
       el("span", {}, el("strong", {}, "Morning briefing"),

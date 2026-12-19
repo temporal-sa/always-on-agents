@@ -1,6 +1,6 @@
 // This synthetic account has its own viewer. Never use the personal chat identity
 // to infer account access, and never retain a brief after switching viewers.
-import { api, badge, el, every, fill, markdown, onCleanup, toast, wfLink } from "./ui.js";
+import { api, badge, el, every, fill, markdown, onCleanup, state, toast, wfLink } from "./ui.js";
 
 const person = (value) => value ? value[0].toUpperCase() + value.slice(1) : "Unassigned";
 const label = (value) => person(value?.replaceAll("_", " "));
@@ -25,7 +25,9 @@ function sourceName(ref) {
 }
 
 export function AccountsView(root) {
-  let viewer = "casey", workload = "support", tab = "Brief";
+  let { viewer = "casey", workload = "support", answered = false } = state.accountTarget || {};
+  delete state.accountTarget;
+  let tab = "Brief";
   let data, loaded = false, disposed = false, revision = 0, advancing = false;
   const url = (path = "") => "/api/sa/" + viewer + path + "?workload=" + encodeURIComponent(workload);
   const isOwner = () => data.current_sa === viewer;
@@ -81,6 +83,9 @@ export function AccountsView(root) {
         initChat();
       }
       render();
+      // On a narrow screen the account chat sits below the entire brief.
+      if (answered && data.answers.at(-1)?.follow_up) answers.scrollIntoView({ block: "nearest" });
+      answered = false;
     } catch (err) {
       if (disposed || request !== revision) return;
       if (!data || [401, 403, 404].includes(err.status)) {
@@ -344,7 +349,9 @@ export function AccountsView(root) {
     if (JSON.stringify(data.answers) !== JSON.stringify(previousAnswers)) {
       previousAnswers = data.answers;
       const record = data.account.workloads.find((w) => w.id === workload);
-      const entries = data.answers.map((a) => el("div", {}, el("strong", {}, a.question),
+      const entries = data.answers.map((a) => el("div", {},
+        a.follow_up ? el("details", {}, el("summary", {}, "Reviewed note from Assistant"), a.question)
+          : el("strong", {}, a.question),
         muted("Recorded status · ", label(record.state), " ", source(record.evidence)),
         a.prototype && muted("Untested draft for SA review. ",
           el("a", { href: url("/prototypes/" + a.ref), download: true }, "Download Markdown")),
@@ -362,6 +369,7 @@ export function AccountsView(root) {
       }), muted("Customer outreach always needs approval."));
   }
 
+  picker.value = viewer;
   select(viewer, workload);
   picker.onchange = () => {
     select(picker.value, workload);

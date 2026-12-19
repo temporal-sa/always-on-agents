@@ -14,6 +14,14 @@ Connect the sample apps. A vendor decision is due and a teammate supplies a miss
 
 The vendor decision is one test of the assistant. A developer must be able to supply unrelated events and a different goal without editing a workflow or adding a branch to the application. Email delivery stays in a local ledger. Only an explicitly configured Slack bot communicates with Slack.
 
+## Personal work and account coverage
+
+The owner can search mail, mark it read, archive it locally, edit a draft and review its exact recipient and text. A stale approval must fail after an edit. The calendar identifies overlaps and suggests open times. Meeting prep uses the selected invitation, mail from its attendees and tasks linked to that meeting. A task created in Today shares its timer and status with the goal the owner sees in conversation. Changing the task while a check is running invalidates that result.
+
+The optional [Google adapter](google.md) reads an owner's Gmail inbox and primary calendar. Credentials stay with the connector. The local snapshot supplies evidence to the worker. The Workflow retains the pending work, decisions and timer. Drafts and delivery receipts remain local.
+
+The owner may share a reviewed note from an email, meeting or task with the [covering SA](solutions-architect.md#bring-a-meeting-action-into-accounts). The note can suggest a change. It cannot grant a permission, send a message or change the authoritative account or technical record.
+
 ## Architecture
 
 Follow one calendar change. The adapter gives it a stable ID and signals the owner's Workflow. Temporal accepts the message even if the worker is down. When the worker returns, the Workflow runs the agent, checks the proposed action against current permissions, and records the result. The next message can start before an independent research job finishes.

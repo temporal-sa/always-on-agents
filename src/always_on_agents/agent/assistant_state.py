@@ -63,14 +63,52 @@ class AssistantState:
             "id": f"start:{profile['revision']}",
             "source": "start",
             "sender": "Connected apps",
-            "text": "Review the sample inbox, calendar and team chat. Prepare a first brief.",
+            "text": "Review the connected inbox, calendar and team chat. Prepare a first brief.",
         }
 
     def pause_goal(self, goal_id: str) -> None:
         goal = next((g for g in self.profile["goals"] if g["id"] == goal_id), None)
         if not goal:
             raise ValueError("Goal not found.")
-        goal.update(status="paused", wake_at="")
+        goal.update(status="paused", wake_at="", version=goal.get("version", 0) + 1)
+
+    def organize(self, change: dict, now: datetime) -> None:
+        """Explicit owner edits use the same goals and timer as conversational requests."""
+        if change["action"] == "forget":
+            self.profile["preferences"] = [p for p in self.profile["preferences"] if p != change["value"]]
+            return
+        key = change["id"]
+        if change["action"] == "mail":
+            # Keep local choices separate from the read-only provider snapshot.
+            triage = self.profile.setdefault("triage", {})
+            if key not in triage and len(triage) >= 500:
+                # JSON key order can change across runs. Expire the oldest decision by timestamp.
+                oldest = min(triage, key=lambda k: (triage[k]["at"], k))
+                del triage[oldest]
+            triage[key] = {"archived": change["archived"], "unread": change["unread"], "at": now.isoformat()}
+            return
+        goals = self.profile["goals"]
+        old = next((g for g in goals if g["id"] == key), None)
+        if not old and not re.fullmatch(r"[a-f0-9-]{36}", key):
+            raise ValueError("This task is no longer available.")
+        task = {k: change[k] for k in ("id", "title", "next_step", "status", "wake_at")}
+        if source := change.get("source_id") or (old or {}).get("source_id"):
+            task["source_id"] = source
+        if task["status"] != "active":
+            task["wake_at"] = ""
+        if old and all(old.get(k) == v for k, v in task.items()):
+            return
+        if task["wake_at"] and task["wake_at"] <= now.isoformat():
+            raise ValueError("Choose a reminder time in the future.")
+        if task["status"] == "active" and sum(g["status"] == "active" and g != old for g in goals) >= MAX_ACTIVE_GOALS:
+            raise ValueError("Pause an active goal before adding another.")
+        task["version"] = (old or {}).get("version", 0) + 1
+        others = [g for g in goals if g != old]
+        self.profile["goals"] = [
+            task,
+            *(g for g in others if g["status"] == "active"),
+            *[g for g in others if g["status"] != "active"][:12],
+        ]
 
     def due(self) -> str:
         """All deadlines are UTC ISO timestamps. The earliest one drives a single timer."""
@@ -100,7 +138,8 @@ class AssistantState:
                     "id": f"follow:{goal['id']}:{due}",
                     "source": "follow_up",
                     "sender": "Goal check",
-                    "text": goal["title"] + " — " + goal["next_step"],
+                    "text": goal["title"] + (" — " + goal["next_step"] if goal["next_step"] else ""),
+                    "version": goal.get("version", 0),
                 }
         return None
 
@@ -110,7 +149,10 @@ class AssistantState:
             return not self.profile["enabled"] or event["id"].split(":")[1] != str(self.profile["revision"])
         if event["source"] == "follow_up":
             goal_id = event["id"].split(":")[1]
-            return not any(g["id"] == goal_id and g["status"] == "active" for g in self.profile["goals"])
+            return not any(
+                g["id"] == goal_id and g["status"] == "active" and g.get("version", 0) == event.get("version", 0)
+                for g in self.profile["goals"]
+            )
         return False
 
     def _apply_goal(self, event: dict, plan: dict, now: datetime) -> None:
@@ -211,10 +253,29 @@ class AssistantState:
                 if event["source"] == "user" and plan["preference"]:
                     self.profile["preferences"] = [*self.profile["preferences"], plan["preference"]][-12:]
         self.pending = pending
-        if event["source"] == "user" or card:
+        if event["source"] in ("user", "prep") or card or (event.get("version") and not self._obsolete(event)):
             attention = "notify"
         event.update(status="failed" if failed else "done", reply=reply, attention=attention, card=card)
         return changes
+
+    def edit_draft(self, key: str, digest: str, recipient: str, body: str, now: datetime) -> dict:
+        """Bind a fresh approval to this exact revision, even when undoing an edit."""
+        pending = self._open_reviews(now)
+        item = pending.get(key)
+        if not item or item["card"]["kind"] != "send":
+            raise ValueError("This draft is no longer pending.")
+        original = item["card"]
+        if original["digest"] != digest:
+            raise ValueError("The draft has changed. Review the current version.")
+        if self._mode(recipient) == "block":
+            raise ValueError("Email to this recipient is blocked.")
+        card = dict(original, recipient=recipient, body=body)
+        card["digest"] = task_key(self.user, json.dumps(card, sort_keys=True))
+        pending[key] = dict(item, card=card, source="compose")
+        if serialized_size(pending) > MAX_REVIEW_BYTES:
+            raise ValueError("Resolve an outstanding review before expanding this draft.")
+        self.pending = pending
+        return {key: {"replaces": digest, "card": card}}
 
     def review(self, key: str, digest: str, approve: bool, now: datetime) -> dict[str, dict]:
         """Confirm the displayed proposal under the rules in force at decision time."""

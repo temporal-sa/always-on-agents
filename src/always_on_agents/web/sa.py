@@ -14,13 +14,23 @@ from fastapi import HTTPException, Response
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, StrictBool
 
+from .. import assistant
 from ..sa.client import AFTER_DEADLINE, start_sample, workflow_id
 from ..sa.records import Records, sample
 from ..workflows.sa import WorkloadWorkflow
+from .personal import _workflow_errors
 
 
 class Question(BaseModel):
     text: str = Field(min_length=1, max_length=6000)
+
+
+class FollowUp(BaseModel):
+    event_id: uuid.UUID
+    source_id: str = Field(min_length=1, max_length=512)
+    workload: str = Field(min_length=1, max_length=80)
+    viewer: str = Field(min_length=1, max_length=80)
+    note: str = Field(min_length=1, max_length=3000)
 
 
 class Review(BaseModel):
@@ -56,7 +66,7 @@ def _package(records, view, viewer):
     )
 
 
-def register_sa_routes(api, client, settings, store):
+def register_sa_routes(api, client, settings, store, check_id):
     records = Records(store)
     account = sample()["account"]
     workloads = {w["id"]: w for w in account["workloads"]}
@@ -76,6 +86,25 @@ def register_sa_routes(api, client, settings, store):
     async def start():
         await start_sample(client(), settings)
         return {"started": True}
+
+    @api.post("/api/assistant/{user}/follow-up")
+    async def follow_up(user: str, request: FollowUp):
+        note = request.note.strip()
+        if not note:
+            raise HTTPException(422, "Review the note to share with the covering SA.")
+        viewer, work = request.viewer, request.workload
+        target = handle(work)
+        # Check the personal source locally. Only the reviewed text crosses into the account.
+        with _workflow_errors(invalid=404):
+            await assistant.organizer_source(client(), settings, check_id(user), request.source_id, store)
+        await start_sample(client(), settings)
+        view = await read(viewer, work)
+        if viewer != view["current_sa"]:
+            raise HTTPException(403, "Select the SA currently covering this workload in Accounts.")
+        with _workflow_errors():
+            ref = await asyncio.to_thread(records.follow_up, user, str(request.event_id), view, viewer, note)
+        await target.execute_update(WorkloadWorkflow.ask, args=[viewer, ref, True])
+        return {"viewer": viewer, "workload": work, "answered": True}
 
     @api.get("/api/sa/{viewer}")
     async def brief(viewer: str, response: Response, workload: str = "support"):

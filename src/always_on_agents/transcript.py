@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+from .agent.agenda import agenda, evidence
 from .agent.assistant_state import task_key
 from .agent.sample_data import CONNECTED_APPS, DOCUMENTS, SAMPLE_EVENTS
 
@@ -65,9 +66,21 @@ def _record_decision(db, user: str, key: str, card: dict) -> None:
     if not row or not row["card"]:
         raise ValueError("Missing proposal in transcript.")
     original = json.loads(row["card"])
+    replaces = card.get("replaces")
+    if replaces:
+        card = card["card"]
     if original == card:
         return
-    if original["status"] != "pending" or original != dict(card, status="pending"):
+    if replaces:
+        if (
+            original["status"] != "pending"
+            or original["digest"] != replaces
+            or card["status"] != "pending"
+            or original["kind"] != "send"
+            or card["kind"] != "send"
+        ):
+            raise ValueError("This edit conflicts with the recorded proposal.")
+    elif original["status"] != "pending" or original != dict(card, status="pending"):
         raise ValueError("This decision conflicts with the recorded proposal.")
     if card["status"] == "sent":
         # The sample provider shares this database. A remote provider must
@@ -174,6 +187,18 @@ def _attach_routes(db, user, timeline):
             item["model_route"] = route
 
 
+def _organizer(store, user, profile, db, now, before=None):
+    from .google_sync import read_snapshot
+
+    rows = db.execute(
+        """SELECT id,source,sender,text,created_at FROM assistant_transcript
+        WHERE owner=? AND source IN ('mail','calendar') AND (? IS NULL OR seq < ?)
+        ORDER BY seq DESC LIMIT 100""",
+        (user, before, before),
+    )
+    return agenda(profile, now, read_snapshot(store.data_dir, user), [dict(row) for row in rows])
+
+
 def view(
     store: AppStore,
     user: str,
@@ -184,6 +209,7 @@ def view(
     interruptible_id: str = "",
 ) -> dict:
     with store._conn() as db:
+        day = _organizer(store, user, profile, db, datetime.now(UTC))
         timeline = _timeline(db, user, queued, pending_ids or [])
         _attach_routes(db, user, timeline)
         deliveries = [
@@ -200,7 +226,8 @@ def view(
         interruptible_id=interruptible_id,
         timeline=timeline,
         samples=SAMPLE_EVENTS,
-        connected_apps=CONNECTED_APPS if profile["enabled"] else [],
+        organizer=day,
+        connected_apps=CONNECTED_APPS if profile["enabled"] and not day["synced_at"] else [],
         deliveries=deliveries,
     )
 
@@ -230,7 +257,9 @@ def context_for(store: AppStore, user: str, event: dict, profile: dict, *, skip_
         for row in rows:
             entry = _for_model(_event(row, now))
             prior.append({**entry, "text": row["text"][:1200], "reply": row["reply"][:1400]})
-    return {
+        day = _organizer(store, user, profile, db, now, before=event["seq"])
+    samples = profile["enabled"] and not day["synced_at"]
+    context = {
         "user_id": user,
         "turn_id": task_key(user, event["id"]),
         "now": now.astimezone(ZoneInfo(profile["timezone"])).isoformat(),
@@ -239,6 +268,14 @@ def context_for(store: AppStore, user: str, event: dict, profile: dict, *, skip_
         "goals": profile.get("goals", []),
         "rules": profile.get("rules", []),
         "preferences": profile.get("preferences", []),
-        "connected_apps": CONNECTED_APPS if profile["enabled"] else [],
-        "documents": DOCUMENTS if profile["enabled"] else [],
+        "organizer": evidence(day, event),
+        "connected_apps": CONNECTED_APPS if samples else [],
+        "documents": DOCUMENTS if samples else [],
     }
+    if event["source"] == "prep":
+        key = event["source_id"]
+        context["goals"] = [g for g in context["goals"] if g.get("source_id") == key]
+        context["recent"] = []
+        context["documents"] = []
+        context["connected_apps"] = CONNECTED_APPS[2:] if samples and key.startswith("sample:vendor") else []
+    return context

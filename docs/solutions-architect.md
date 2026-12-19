@@ -8,6 +8,7 @@ Use Python 3.12 or later and [uv](https://docs.astral.sh/uv/) from the repositor
 
 ```bash
 uv run --locked pytest -q tests/test_sa_handoff.py tests/test_sa_accounts.py
+uv run --locked pytest -q tests/test_follow_up.py
 uv run --locked pytest -q -s tests/test_sa_research.py::test_retry_comparison
 ```
 
@@ -28,6 +29,14 @@ The walkthrough starts at 10:10 a.m. Pacific on January 12, 2027. Its clock runs
 ```bash
 AGENT_DATA_DIR="$(mktemp -d)" bash scripts/run-local.sh
 ```
+
+## Bring a meeting action into Accounts
+
+Connect the sample apps. Under **Today**, open **Fernbridge · Support agent** and choose **SA follow-up**. The same control works on an email or a task under **Goals**. Select **Always-on support agent** and the SA currently covering the workload. Enter a note such as “Lee will bring the retry counts. Can we reuse the existing framework if retrieval repeats?” Review it and choose **Share note with Accounts**.
+
+The [web route](../src/always_on_agents/web/sa.py) checks the original item in the personal workspace. Only your note goes to the selected workload and its configured model. The original item, sender, source ID and personal conversation stay out of the account. The account chat shows a suggested next step. Check the proposed actions in the brief against Opine. Sharing a note leaves the recorded commitments, permissions and customer draft unchanged.
+
+The [test](../tests/test_follow_up.py) submits the same request twice, restarts the workers and retries. One answer appears. The Workflow carries the reference across runs, and the local provider can recover a completed answer after it leaves the recent chat. A change in coverage or evidence hides the previous suggestions. Review the note again before sharing with a new SA.
 
 ## Follow one event through the three layers
 

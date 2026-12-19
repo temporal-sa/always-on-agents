@@ -50,6 +50,7 @@ class AssistantResearchActivities:
         context = context_for(self.store, user, question, profile)
         sources = [{"id": doc["id"], "title": doc["title"], "snippet": doc["body"]} for doc in context["documents"][:8]]
         earlier = [item for item in context["recent"] if item["source"] != "research"][-5:]
+        # The helper snapshots its evidence. Do not copy the private Google snapshot into that workspace.
         messages = [*context["connected_apps"], *earlier, context["event"]]
         for index, item in enumerate(messages):
             sources.append(

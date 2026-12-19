@@ -169,6 +169,21 @@ class Records:
             Path(temp.name).unlink(missing_ok=True)
         return key
 
+    def follow_up(self, user: str, event_id: str, view: dict, viewer: str, note: str) -> str:
+        """Bind a retried handoff to the same reader, workload and exact note."""
+        key = identity({"owner": user, "follow_up": event_id})
+        question = {
+            "viewer": viewer,
+            "workload": view["workflow_id"],
+            "text": note,
+            "follow_up": True,
+            "revision": view["revision"],
+        }
+        self.save(question, key=key)
+        if self.read(key) != question:
+            raise ValueError("The note, destination or account evidence changed. Review and submit a new note.")
+        return key
+
     def draft(self, view: dict, viewer: str, body: str, recipient: str, attachments: list[str]) -> dict:
         data = sample()
         sources = source_view(data, view, viewer)

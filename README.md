@@ -53,6 +53,16 @@ The launcher always uses a local Temporal server and the `default` namespace. To
 
 Use **Morning briefing** to change the time or disconnect the samples. Use **Goals** to pause follow-ups. While the assistant is answering your message, choose **Stop** to discard that turn and send a correction. A provider may still finish a call it has already received.
 
+### From inbox to follow-up
+
+Open **Today** after connecting the sample apps. Try these three paths with the same owner.
+
+1. Search for Maya, open **Weekend support for the cutover** and choose **Draft reply**. Edit the proposal and approve the revised text. Check the local outbox. Read and archive changes also stay local.
+2. Open **Fernbridge · Support agent** and choose **Prepare meeting**. Check the brief against the invitation. **Add task** links the next step to the meeting. Give it a reminder, close the tab and come back after it fires. Use **Goals** to reschedule, pause or complete it.
+3. Choose **SA follow-up** on the task. Write the note you want the covering SA to see. Only the reviewed note goes into the [account conversation](docs/solutions-architect.md#bring-a-meeting-action-into-accounts). Check the proposed actions against Opine before changing a commitment.
+
+To try [read-only Gmail and Google Calendar sync](docs/google.md), start with a fresh owner and a Google test account. The optional connector reads inbox excerpts and the next seven days of meetings. It can wake the assistant while the browser is closed. It cannot send email, book time or change Google data. The app shows three possible 30-minute slots during weekday working hours when the calendar has enough information.
+
 ## What wakes a conversation
 
 **Temporal is the inbox.** A calendar change goes straight to `assistant-{owner}`. The Workflow can receive it while every worker is offline. When a worker returns, it replays the conversation, runs one turn and publishes the answer. The browser can reconnect at any point.

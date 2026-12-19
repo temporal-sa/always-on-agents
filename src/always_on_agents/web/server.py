@@ -202,7 +202,7 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
         return JSONResponse({"detail": cause}, status_code=409)
 
     register_personal_routes(api, tc, settings, store, _check_id)
-    register_sa_routes(api, tc, settings, store)
+    register_sa_routes(api, tc, settings, store, _check_id)
 
     # -- config ------------------------------------------------------------------
 
