@@ -1,52 +1,31 @@
-"""One Workflow coordinates a whole session across turns, approvals, and clients.
+"""One Workflow per conversation in Session lab.
 
-A simplified version of the patterns in Temporal Agent Kit (experimental:
-https://github.com/temporal-community/temporal-agent-kit):
+The send_message Update accepts a message that starts a turn, joins the
+active turn or waits in the queue. A client can reconnect with events_since
+and its last event offset. Try recovery drill 5 in docs/reference.md.
 
-* Accepting a message is separate from finishing the work it asks for. The
-  ``send_message`` Update returns as soon as the message is accepted, saying
-  whether it started a turn, joined the running turn, or was queued.
-* Approval is separate from the action's result. When the agent wants to run a
-  tool that affects other people, the session records a pending approval for
-  that exact action and those exact parameters, then waits, with a deadline.
-  The pending approval survives the client disconnecting and the worker
-  restarting. If the deadline passes, the approval expires and cleanup runs.
-* Clients follow the session by reading its event log from an offset
-  (``events_since``). Disconnecting stops nothing; reconnecting resumes from
-  the last event the client saw.
+During a turn, a tool may need permission. The Workflow records the exact
+parameters and deadline, then waits for approval. A worker restart preserves
+that decision point. An expired request triggers cleanup.
 
-And the session is wired to the rest of the system:
+A reminder runs as a delayed Standalone Activity. It signals the session
+or delivers to the outbox if the session has closed. A research job signals
+its ID so its answer can wait behind a pending approval. Only messages from
+the user become memory sources.
 
-* The agent can wake itself up. Its ``set_timer`` tool submits a delayed job
-  through the same scheduling path as briefings (a Standalone Activity with a
-  start delay). When the job runs, it signals this session, which runs a turn
-  with the agent's note. The session stays open while timers are pending; if
-  it has ended anyway, the note goes to the user's outbox.
-* What the user says is source material for memory: each message is recorded
-  and the user's consolidation Workflow is notified.
+The Workflow initializes state before handlers can run, validates Updates
+before accepting them and carries a bounded snapshot through Continue-As-New.
+The design adapts patterns from the experimental Temporal Agent Kit
+(https://github.com/temporal-community/temporal-agent-kit).
 
-Why a Workflow and not a chat server's memory: the session outlives any one
-process. A browser can close, the worker can restart, and an approval can sit
-pending for minutes; the session's state lives in Temporal, so all of that
-just resumes.
-
-What to notice:
-
-* Updates have validators. A rejected message or approval never enters the
-  Workflow's history, so a bad request leaves no trace to replay.
-* ``@workflow.init`` builds the state before any handler runs, so a message
-  that arrives together with the start is handled correctly.
-* Long sessions call Continue-As-New and carry a snapshot forward
-  (``_snapshot``), so no single run's history grows without bound.
-
-See it happen: recovery drill 5 in the README, or chat in the web UI while
-restarting the worker.
+For the always-on conversation per owner, start with assistant.py.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -80,6 +59,7 @@ with workflow.unsafe.imports_passed_through():
         ToolCall,
         ToolResult,
         WakeUp,
+        research_job_id,
     )
     from .agent_loop import TOOL_RETRY, WorkflowAgentLoop, execute_tool
     from .briefing import DELIVERY_RETRY
@@ -102,6 +82,19 @@ TURNS_PER_RUN = 40
 WAKE_UP_PREFIX = "[Automated wake-up]"
 
 
+def _timer_turn(timer_id: str, note: str) -> dict[str, str]:
+    return {
+        "message_id": f"timer:{timer_id}",
+        "kind": "timer",
+        "text": f"{WAKE_UP_PREFIX} A timer you set has fired. Your note to yourself: {note}\n"
+        "Do it now. Your reply is shown to the user.",
+    }
+
+
+def _research_turn(job_id: str) -> dict[str, str]:
+    return {"message_id": job_id, "kind": "research", "text": f"[Research ready] {job_id}"}
+
+
 @workflow.defn
 class SessionWorkflow:
     @workflow.init
@@ -111,8 +104,7 @@ class SessionWorkflow:
         self._messages = state.messages
         self._events = state.events
         self._next_seq = state.next_seq
-        self._seen: dict[str, None] = dict.fromkeys(state.seen_client_message_ids)
-        self._message_fingerprints = dict(state.message_fingerprints)
+        self._seen = {key: state.message_fingerprints.get(key) for key in state.seen_client_message_ids}
         self._queue: list[dict[str, str]] = list(state.queued)
         self._turns = state.turns
         self._turns_this_run = 0
@@ -122,6 +114,7 @@ class SessionWorkflow:
         self._recording_tail: asyncio.Future[Any] | None = None
         self._approvals: dict[str, PendingApproval] = {}
         self._timers: dict[str, PendingTimer] = {t.timer_id: t for t in state.timers}
+        self._research = {job_id: _research_turn(job_id) for job_id in state.pending_research}
         self._turn_running = False
         self._closed = False
         # agent(invariant): emitted here, not in run(). A message that arrives with the
@@ -146,8 +139,7 @@ class SessionWorkflow:
                 and self._recording_tail.exception() is None
             ):
                 self._recording_tail = None
-        self._seen[message.client_message_id] = None
-        self._message_fingerprints[message.client_message_id] = message.fingerprint()
+        self._seen[message.client_message_id] = message.fingerprint()
         record_on_accept = workflow.patched("session-record-every-accepted-message")
         if self._turn_running and message.mode == "auto":
             self._joined.append({"type": "text", "text": message.text, "recorded": record_on_accept})
@@ -190,11 +182,11 @@ class SessionWorkflow:
         if not message.client_message_id:
             raise ApplicationError("Client message ID is empty.")
         if message.client_message_id in self._seen:
-            fingerprint = self._message_fingerprints.get(message.client_message_id)
+            fingerprint = self._seen[message.client_message_id]
             if fingerprint is not None and fingerprint != message.fingerprint():
                 raise ApplicationError("This message ID was already used for different text or delivery mode.")
             return
-        if len(self._queue) + len(self._joined) + len(self._timers) >= MAX_PENDING_ITEMS:
+        if self._pending_count() >= MAX_PENDING_ITEMS:
             raise ApplicationError("The session has too much pending work. Wait before sending another message.")
         if sum(not recording.done() for recording in self._recordings) >= MAX_PENDING_ITEMS:
             raise ApplicationError("Memory source writes are backed up. Wait before sending another message.")
@@ -232,25 +224,27 @@ class SessionWorkflow:
     @workflow.signal
     def timer_fired(self, wake: WakeUp) -> None:
         """Sent by the delayed wake-up job. Queues a turn that acts on the agent's note."""
-        key = f"timer:{wake.timer_id}"
-        if key in self._seen:
-            return  # a retried wake-up job
-        if self._bounded:
-            timer = self._timers.get(wake.timer_id)
+        timer = self._timers.pop(wake.timer_id, None)
+        # A signal can arrive before run() on a fresh continuation.
+        if self._bounded or workflow.patched("session-payload-budgets-v1"):
             if timer is None:
-                return  # Only an accepted timer may contribute work to the bounded backlog.
-            wake = WakeUp(wake.session_workflow_id, wake.user_id, timer.timer_id, timer.note)
-        self._seen[key] = None
-        self._timers.pop(wake.timer_id, None)
-        self._emit("timer_fired", wake.note, timer_id=wake.timer_id)
-        self._queue.append(
-            {
-                "message_id": key,
-                "kind": "timer",
-                "text": f"{WAKE_UP_PREFIX} A timer you set has fired. Your note to yourself: {wake.note}\n"
-                "Do it now. Your reply is shown to the user.",
-            }
-        )
+                return  # Cancelled, already handled, or never scheduled here.
+            note = timer.note
+        else:  # Earlier histories used the note carried by the signal.
+            key = f"timer:{wake.timer_id}"
+            if key in self._seen:
+                return
+            self._seen[key] = None
+            note = wake.note
+        self._emit("timer_fired", note, timer_id=wake.timer_id)
+        self._queue.append(_timer_turn(wake.timer_id, note))
+
+    @workflow.signal
+    def research_ready(self, job_id: str) -> None:
+        turn = self._research.pop(job_id, None)
+        if turn and not self._closed:
+            self._emit("research_ready", "Research finished.", job_id=job_id)
+            self._queue.append(turn)
 
     @workflow.query
     def events_since(self, after_seq: int) -> list[SessionEvent]:
@@ -274,6 +268,7 @@ class SessionWorkflow:
             last_seq=self._next_seq - 1,
             closed=self._closed,
             pending_timers=list(self._timers.values()),
+            pending_research=list(self._research),
         )
 
     # -- main loop -----------------------------------------------------------
@@ -286,8 +281,8 @@ class SessionWorkflow:
             try:
                 await workflow.wait_condition(lambda: bool(self._queue) or self._closed, timeout=idle)
             except TimeoutError:
-                if self._timers:
-                    continue  # idle, but a timer will wake this session: stay open for it
+                if self._timers or self._research:
+                    continue  # A pending job will wake this session.
                 self._closed = True
                 self._emit("session_closed", "Closed after being idle.")
             if not self._queue:
@@ -306,8 +301,7 @@ class SessionWorkflow:
                 # Close can arrive while the source writes drain. Do not restart
                 # a closing session with a fresh run's default open state.
                 if not self._bounded or not self._closed:
-                    workflow.continue_as_new(SessionInput(**{**request.__dict__, "state": self._snapshot()}))
-        await self._finish_recordings()
+                    workflow.continue_as_new(replace(request, state=self._snapshot()))
         await workflow.wait_condition(workflow.all_handlers_finished)
         return "closed"
 
@@ -319,7 +313,6 @@ class SessionWorkflow:
         if self._bounded:
             trim_completed_turns(self._messages, RECENT_CONTEXT_BYTES)
         previous = list(self._messages)
-        checkpoint = len(self._messages)
         opening = {"role": "user", "content": queued["text"]}
         self._messages.append(opening)
         remember = None
@@ -342,7 +335,13 @@ class SessionWorkflow:
             turn_id=turn_id,
             approval_gate=self._approval_gate,
             drain_joined=self._drain_joined,
-            local_tools={"set_timer": self._set_timer},
+            local_tools={
+                "set_timer": self._set_timer,
+                "list_timers": self._list_timers,
+                "cancel_timer": self._cancel_timer,
+                "start_research": self._start_research,
+                "get_research_result": self._get_research_result,
+            },
             bounded_context=self._bounded,
         )
         try:
@@ -352,10 +351,7 @@ class SessionWorkflow:
             # Keep the conversation valid for the next turn and tell the client.
             # agent(invariant): the Claude API rejects a conversation with an unanswered
             # tool_use, so roll back to this turn's user message before replying.
-            if self._bounded:
-                self._messages[:] = [*previous, opening]
-            else:
-                del self._messages[checkpoint + 1 :]
+            self._messages[:] = [*previous, opening]
             self._messages.append({"role": "assistant", "content": "I could not finish that request."})
             detail = str(err.cause if isinstance(err, ActivityError) else err)
             self._emit("turn_failed", detail[:2048] if self._bounded else detail, turn_id=turn_id)
@@ -378,7 +374,53 @@ class SessionWorkflow:
                     queued_late["recorded"] = "true"
                 self._queue.insert(0, queued_late)
 
-    # -- timers ---------------------------------------------------------------
+    # -- callbacks ------------------------------------------------------------
+
+    async def _start_research(self, call: ToolCall) -> ToolResult:
+        if not workflow.patched("session-research-callback-v1"):
+            return await execute_tool(call, bounded=self._bounded)
+        job_id = research_job_id(call)
+        if self._pending_count() >= MAX_PENDING_ITEMS or job_id in self._research:
+            return ToolResult(call.tool_use_id, "Cannot accept another research job right now.", True)
+        # Reserve before submitting. A fast helper can signal before the
+        # Activity that started it returns, even on its first attempt.
+        require_payload_budget(job_id, 512, "Research job ID")
+        call.reply_to = workflow.info().workflow_id
+        self._research[job_id] = _research_turn(job_id)
+        try:
+            require_payload_budget(self._pending_reserve(), PENDING_BYTES, "Pending session work")
+            result = await execute_tool(call, bounded=self._bounded)
+        except (ActivityError, ApplicationError):
+            self._research.pop(job_id, None)
+            raise
+        if result.is_error:
+            self._research.pop(job_id, None)
+        return result
+
+    async def _get_research_result(self, call: ToolCall) -> ToolResult:
+        # Even if the model asks early, never hold a chat turn open for a helper.
+        job_id = str(call.input.get("job_id", ""))
+        if job_id in self._research:
+            return ToolResult(call.tool_use_id, json.dumps({"job_id": job_id, "status": "running"}))
+        return await execute_tool(call, bounded=self._bounded)
+
+    async def _list_timers(self, call: ToolCall) -> ToolResult:
+        return ToolResult(call.tool_use_id, json.dumps([t.__dict__ for t in self._timers.values()]))
+
+    async def _cancel_timer(self, call: ToolCall) -> ToolResult:
+        timer_id = str(call.input.get("timer_id", ""))
+        if timer_id in self._timers:
+            cancelled = await workflow.execute_activity_method(
+                AgentActivities.cancel_wakeup,
+                timer_id,
+                start_to_close_timeout=timedelta(minutes=1),
+                retry_policy=TOOL_RETRY,
+                summary="cancel reminder",
+            )
+            if cancelled and (timer := self._timers.pop(timer_id, None)):
+                self._emit("timer_cancelled", timer.note, timer_id=timer_id)
+                return ToolResult(call.tool_use_id, "Reminder cancelled.")
+        return ToolResult(call.tool_use_id, "That reminder is no longer pending in this chat.", True)
 
     async def _set_timer(self, call: ToolCall) -> ToolResult:
         try:
@@ -398,10 +440,7 @@ class SessionWorkflow:
             try:
                 require_payload_budget(note, TIMER_NOTE_BYTES, "Timer note")
                 require_payload_budget(timer_id, 512, "Timer ID")
-                if (
-                    len(self._timers) >= MAX_PENDING_TIMERS
-                    or len(self._queue) + len(self._joined) + len(self._timers) >= MAX_PENDING_ITEMS
-                ):
+                if len(self._timers) >= MAX_PENDING_TIMERS or self._pending_count() >= MAX_PENDING_ITEMS:
                     return ToolResult(
                         call.tool_use_id, "Too many pending timers or messages. Wait before scheduling more.", True
                     )
@@ -422,10 +461,6 @@ class SessionWorkflow:
         except ActivityError:
             self._timers.pop(timer_id, None)
             raise
-        # agent(invariant): a short timer can fire before this Activity's result is
-        # recorded. Re-adding a fired timer would stop the session from ever closing when idle.
-        if f"timer:{timer_id}" not in self._seen:
-            self._timers[timer_id] = timer
         self._emit("timer_set", note, timer_id=timer_id, fires_at=fires_at, delay_seconds=delay)
         return ToolResult(call.tool_use_id, json.dumps({"timer_id": timer_id, "fires_at": fires_at}))
 
@@ -528,30 +563,26 @@ class SessionWorkflow:
         self._events.append(SessionEvent(seq=self._next_seq, kind=kind, text=text, data=data))
         self._next_seq += 1
 
+    def _pending_count(self) -> int:
+        return len(self._queue) + len(self._joined) + len(self._timers) + len(self._research)
+
     def _pending_reserve(
         self, message: SendMessageInput | None = None, *, timer: PendingTimer | None = None
     ) -> dict[str, Any]:
-        # Reserve both the timer state and its eventual queued text, so firing
-        # an accepted timer cannot overfill a backlog of accepted user messages.
+        # Reserve the exact turn each callback will enqueue, so an accepted
+        # job can finish even while the user fills the rest of the backlog.
         timers = [*self._timers.values(), *([timer] if timer is not None else [])]
-        return {
+        reserve = {
             "queued": self._queue,
             "joined": self._joined,
             "incoming": [{"message_id": message.client_message_id, "text": message.text, "recorded": "true"}]
             if message
             else [],
-            "timers": [
-                {
-                    "pending": item,
-                    "wake": {
-                        "message_id": f"timer:{item.timer_id}",
-                        "kind": "timer",
-                        "text": f"{WAKE_UP_PREFIX} A timer you set has fired. Your note to yourself: {item.note}\nDo it now. Your reply is shown to the user.",
-                    },
-                }
-                for item in timers
-            ],
+            "timers": [{"pending": item, "wake": _timer_turn(item.timer_id, item.note)} for item in timers],
         }
+        if self._research:
+            reserve["research"] = list(self._research.values())
+        return reserve
 
     def _recent_events(self) -> list[SessionEvent]:
         events: list[SessionEvent] = []
@@ -571,9 +602,8 @@ class SessionWorkflow:
             queued=self._queue,
             turns=self._turns,
             timers=list(self._timers.values()),
-            message_fingerprints={
-                key: self._message_fingerprints[key] for key in seen if key in self._message_fingerprints
-            },
+            pending_research=list(self._research),
+            message_fingerprints={key: self._seen[key] for key in seen if self._seen[key] is not None},
         )
         if self._bounded:
             require_payload_budget(state, SESSION_STATE_BYTES, "Session continuation state")

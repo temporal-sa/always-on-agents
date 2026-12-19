@@ -47,21 +47,24 @@ def _assert_tool_pairs(messages):
 
 async def test_recent_context_and_real_continuation_stay_bounded(settings, store):
     requests = []
+    finish_research = asyncio.Event()
 
     class ChattyModel(FakeModel):
         async def complete(self, request):
             if request.purpose == "memory":
                 return _text('{"notes": []}')
+            if request.purpose == "research":
+                await asyncio.wait_for(finish_research.wait(), timeout=30)
             if request.purpose != "session":
                 return await super().complete(request)
             requests.append(copy.deepcopy(request))
-            if isinstance(request.messages[-1]["content"], str):
-                if request.messages[-1]["content"].startswith("Send me"):
-                    return await super().complete(request)
-                return _tool_calls(request.messages, [("get_weekly_briefing", {})])
-            if any(b.get("name") == "set_timer" for m in request.messages[-2:-1] for b in m["content"]):
-                return _text("Timer accepted.")
-            return _text("A detailed reply. " + "r" * 20000)
+            last = request.messages[-1]["content"]
+            if isinstance(last, str):
+                if last.startswith("Turn "):
+                    return _tool_calls(request.messages, [("get_weekly_briefing", {})])
+            elif any(b.get("name") == "get_weekly_briefing" for b in request.messages[-2]["content"]):
+                return _text("A detailed reply. " + "r" * 20000)
+            return await super().complete(request)
 
     async with await WorkflowEnvironment.start_local(
         dev_server_existing_path=shutil.which("temporal"),
@@ -74,6 +77,9 @@ async def test_recent_context_and_real_continuation_stay_bounded(settings, store
             runs = {(await handle.describe()).run_id}
             await app.send_session_message(client, "bounded-history", "timer", 'Send me "later" in 120 seconds')
             await eventually(lambda: _idle(client, "bounded-history"))
+            await app.send_session_message(client, "bounded-history", "job", "Research competitor pricing.")
+            await eventually(lambda: _idle(client, "bounded-history"))
+            (job_id,) = (await app.session_status(client, "bounded-history")).pending_research
             for index in range(12):
                 await app.send_session_message(
                     client, "bounded-history", f"message-{index}", f"Turn {index}: " + "u" * 4000
@@ -82,6 +88,14 @@ async def test_recent_context_and_real_continuation_stay_bounded(settings, store
                 runs.add((await handle.describe()).run_id)
             status = await app.session_status(client, "bounded-history")
             assert len(status.pending_timers) == 1
+            assert status.pending_research == [job_id]
+            finish_research.set()
+
+            async def answered():
+                events = await app.session_events(client, "bounded-history", status.last_seq)
+                return any(e.kind == "assistant" and "Two competitors" in e.text for e in events)
+
+            await eventually(answered)
             await handle.signal("close")
             await handle.result()
             runs.add((await handle.describe()).run_id)

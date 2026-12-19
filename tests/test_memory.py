@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from datetime import timedelta
 
 import pytest
+from temporalio.exceptions import ApplicationError
 
 from always_on_agents import app
+from always_on_agents.activities.memory import _validate
 from always_on_agents.domain import ConsolidationInput, ConsolidationOutcome
 from always_on_agents.store import AppStore, InjectedFault, StaleBatchError
 from always_on_agents.workflows.memory import MemoryConsolidationWorkflow, consolidation_workflow_id
@@ -20,6 +23,23 @@ FEEDBACK = "Next time, lead with the decisions that need my attention."
 
 def _handle(client, user_id):
     return client.get_workflow_handle_for(MemoryConsolidationWorkflow.run, consolidation_workflow_id(user_id))
+
+
+@pytest.mark.parametrize(
+    "proposal",
+    [
+        {"notes": {}},
+        {"notes": [{"text": None, "sources": ["1"]}]},
+        {"notes": [{"text": "A note", "sources": "1"}]},
+        {"notes": [{"text": "A note", "sources": [1]}]},
+        {"notes": [{"text": "A note", "sources": ["other"]}]},
+    ],
+)
+def test_malformed_proposals_cannot_replace_saved_memory(proposal):
+    with pytest.raises(ApplicationError) as err:
+        _validate(json.dumps(proposal), allowed_sources={"1"})
+    assert err.value.type == "InvalidProposal"
+    assert not err.value.non_retryable
 
 
 async def test_batches_by_count(client, settings, store, workers):

@@ -1,38 +1,23 @@
-"""Workspace management between turns.
+"""A pool keeps compute ready. A lease owns the files for one workspace.
 
-``WorkspacePoolWorkflow`` is a long-lived controller for a hot pool of sandbox
-VMs: it keeps some ready, hands them out on claim, health-checks them, reclaims
-VMs whose owner is gone, destroys VMs it never recorded, and rate-limits
-creation. It carries its state into fresh runs with Continue-As-New.
+WorkspacePoolWorkflow reconciles capacity and health on each tick or
+wake-up. It rate-limits creation and reclaims abandoned VMs. A short
+Update grants a claim or asks the caller's Activity to retry later.
+The pool carries its state across Continue-As-New.
 
-``WorkspaceLeaseWorkflow`` holds one workspace's VM. Its lifetime is separate
-from the agent's: it restores saved files when work arrives, waits while the
-agent works, and when the workspace goes idle it saves the files, records
-that, and only then releases the VM. If a worker fails after the save is
-recorded, recovery continues with the release.
+WorkspaceLeaseWorkflow restores files before accepting edits. On idle
+or finish it drains accepted writes, snapshots the files and releases
+the VM. A restart after Temporal records the snapshot resumes at release.
 
-Temporal coordinates; the application still calls the compute and storage
-APIs, and a waiting Workflow does not itself suspend a VM or stop its charges.
-
-Why the split: an agent's sandbox is expensive to keep and slow to create.
-The pool trades a few idle VMs for instant starts. The lease makes sure that
-giving a VM back never loses work: the save is a recorded step, so a crash
-between "saved" and "released" resumes at the release, not before the save.
-
-What to notice:
-
-* The pool is a control loop: reconcile, then sleep until a tick or a wake-up
-  from a handler. Every provider call in it is an Activity with retries.
-* A claim is a short Update. The caller's Activity retries when a VM is unavailable.
-* Orphan cleanup covers both directions: VMs claimed by a lease that no longer
-  runs, and VMs the provider has that the pool never recorded.
-
-See it happen: recovery drill 6 in the README, or the Workspace page in the web UI.
+The local provider in store.py uses folders for VMs. A real provider
+would charge for allocated resources even while a Workflow waits.
+Try recovery drill 6 in docs/reference.md.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -55,6 +40,7 @@ with workflow.unsafe.imports_passed_through():
         ReleaseRequest,
         RestoreRequest,
         SnapshotRequest,
+        SnapshotResult,
         VmRecord,
     )
 
@@ -321,6 +307,30 @@ class WorkspacePoolWorkflow:
         )
 
 
+def workspace_cancellation(owner_run_id: str) -> workflow.ActivityCancellationType:
+    # Older runs did not attach an owner to file operations.
+    if owner_run_id:
+        return workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED
+    return workflow.ActivityCancellationType.TRY_CANCEL
+
+
+def check_cancellation(owner_run_id: str) -> None:
+    # A file operation may finish successfully after cancellation was requested.
+    if owner_run_id and workflow.cancellation_reason() is not None:
+        raise asyncio.CancelledError
+
+
+async def finish_cleanup[T](save_and_release: Coroutine[Any, Any, T]) -> T:
+    """Let a snapshot already in progress finish before propagating cancellation."""
+    cleanup = asyncio.create_task(save_and_release)
+    try:
+        return await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        if workflow.cancellation_reason() is not None:
+            await asyncio.shield(cleanup)
+        raise
+
+
 @workflow.defn
 class WorkspaceLeaseWorkflow:
     def __init__(self) -> None:
@@ -347,11 +357,7 @@ class WorkspaceLeaseWorkflow:
                 WorkspaceActivities.write_workspace_file,
                 args=args,
                 start_to_close_timeout=timedelta(seconds=30),
-                cancellation_type=(
-                    workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED
-                    if self._owner_run_id
-                    else workflow.ActivityCancellationType.TRY_CANCEL
-                ),
+                cancellation_type=workspace_cancellation(self._owner_run_id),
                 retry_policy=PROVIDER_RETRY,
                 summary=f"write workspace file: {name}",
             )
@@ -382,35 +388,35 @@ class WorkspaceLeaseWorkflow:
 
     @workflow.run
     async def run(self, request: LeaseInput) -> LeaseOutcome:
-        if not workflow.patched("workspace-lease-fenced-cleanup"):
-            return await self._run_legacy(request)
-        self._owner_run_id = workflow.info().run_id
+        fenced = workflow.patched("workspace-lease-fenced-cleanup")
+        self._owner_run_id = workflow.info().run_id if fenced else ""
         self._vm_id = await workflow.execute_activity_method(
             WorkspaceActivities.claim_vm,
             ClaimRequest(
-                request.workspace_id, workflow.info().workflow_id, request.pool_workflow_id, self._owner_run_id
+                request.workspace_id,
+                workflow.info().workflow_id,
+                request.pool_workflow_id if fenced else "",
+                self._owner_run_id,
             ),
             start_to_close_timeout=timedelta(minutes=10),
-            cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+            cancellation_type=workspace_cancellation(self._owner_run_id),
             retry_policy=PROVIDER_RETRY,
             summary="claim VM from pool",
         )
         restored_from = None
         cleanup_required = True
         try:
-            if workflow.cancellation_reason() is not None:
-                raise asyncio.CancelledError
+            check_cancellation(self._owner_run_id)
             self._stage = "restoring"
             restored_from = await workflow.execute_activity_method(
                 WorkspaceActivities.restore_workspace,
                 RestoreRequest(request.workspace_id, self._vm_id, self._owner_run_id),
                 start_to_close_timeout=timedelta(minutes=5),
-                cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+                cancellation_type=workspace_cancellation(self._owner_run_id),
                 retry_policy=PROVIDER_RETRY,
                 summary="restore workspace files",
             )
-            if workflow.cancellation_reason() is not None:
-                raise asyncio.CancelledError
+            check_cancellation(self._owner_run_id)
             self._stage = "active"
             idle = timedelta(seconds=request.idle_timeout_seconds)
             while not self._done:
@@ -418,7 +424,11 @@ class WorkspaceLeaseWorkflow:
                 try:
                     await workflow.wait_condition(lambda: self._touched or self._done, timeout=idle)
                 except TimeoutError:
-                    break
+                    if not self._writing or not workflow.patched("workspace-idle-after-write"):
+                        break
+                    # A slow write is still work. Start a fresh idle interval
+                    # when it completes, unless the user explicitly finishes.
+                    await workflow.wait_condition(lambda: not self._writing or self._done)
         except asyncio.CancelledError:
             # Cache eviction also cancels Python tasks. It must replay later,
             # rather than start external cleanup while the Worker is evicting.
@@ -430,85 +440,31 @@ class WorkspaceLeaseWorkflow:
         finally:
             # A normal cancellation must preserve edits already accepted by
             # Update handlers. Their Activities and this cleanup finish first.
-            if cleanup_required:
-                cleanup = asyncio.create_task(self._save_and_release(request))
-                try:
-                    saved = await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    if workflow.cancellation_reason() is not None:
-                        await asyncio.shield(cleanup)
-                    raise
+            if fenced and cleanup_required:
+                saved = await finish_cleanup(self._save_and_release(request))
+        if not fenced:  # Older histories saved only on a normal exit.
+            saved = await self._save_and_release(request)
         return LeaseOutcome(request.workspace_id, self._vm_id, restored_from, saved.snapshot_id or None, saved.files)
 
-    async def _save_and_release(self, request: LeaseInput) -> Any:
+    async def _save_and_release(self, request: LeaseInput) -> SnapshotResult:
+        # Stop accepting writes and drain existing edits before snapshotting.
         self._stage = "saving"
         await workflow.wait_condition(workflow.all_handlers_finished)
+        suffix = self._owner_run_id or workflow.info().run_id[:8]
         saved = await workflow.execute_activity_method(
             WorkspaceActivities.snapshot_workspace,
-            SnapshotRequest(
-                request.workspace_id, self._vm_id, f"{request.workspace_id}-{self._owner_run_id}", self._owner_run_id
-            ),
+            SnapshotRequest(request.workspace_id, self._vm_id, f"{request.workspace_id}-{suffix}", self._owner_run_id),
             start_to_close_timeout=timedelta(minutes=10),
-            cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+            cancellation_type=workspace_cancellation(self._owner_run_id),
             retry_policy=PROVIDER_RETRY,
             summary="save workspace files",
         )
+        # agent(invariant): only release after the snapshot is recorded. The pool may wipe this VM immediately.
         self._stage = "releasing"
+        owner = workflow.info().workflow_id if self._owner_run_id else ""
         await workflow.get_external_workflow_handle(request.pool_workflow_id).signal(
             WorkspacePoolWorkflow.release,
-            ReleaseRequest(request.workspace_id, self._vm_id, workflow.info().workflow_id, self._owner_run_id),
+            ReleaseRequest(request.workspace_id, self._vm_id, owner, self._owner_run_id),
         )
         self._stage = "released"
         return saved
-
-    async def _run_legacy(self, request: LeaseInput) -> LeaseOutcome:
-        me = workflow.info().workflow_id
-        vm_id = await workflow.execute_activity_method(
-            WorkspaceActivities.claim_vm,
-            ClaimRequest(workspace_id=request.workspace_id, owner_workflow_id=me),
-            start_to_close_timeout=timedelta(minutes=10),
-            retry_policy=PROVIDER_RETRY,
-            summary="claim VM from pool",
-        )
-        self._vm_id = vm_id
-
-        # Work is arriving: put the saved files back before the agent uses them.
-        self._stage = "restoring"
-        restored_from = await workflow.execute_activity_method(
-            WorkspaceActivities.restore_workspace,
-            RestoreRequest(workspace_id=request.workspace_id, vm_id=vm_id),
-            start_to_close_timeout=timedelta(minutes=5),
-            retry_policy=PROVIDER_RETRY,
-            summary="restore workspace files",
-        )
-
-        self._stage = "active"
-        idle = timedelta(seconds=request.idle_timeout_seconds)
-        while not self._done:
-            self._touched = False
-            try:
-                await workflow.wait_condition(lambda: self._touched or self._done, timeout=idle)
-            except TimeoutError:
-                break  # idle long enough
-
-        # Save first, and let Temporal record it. Only then release the VM.
-        # agent(invariant): keep this order. Releasing first lets the pool wipe the VM
-        # before its files are saved.
-        self._stage = "saving"
-        # Stop accepting new edits, then let every previously accepted edit
-        # finish before taking the snapshot that permits compute release.
-        await workflow.wait_condition(workflow.all_handlers_finished)
-        snapshot_id = f"{request.workspace_id}-{workflow.info().run_id[:8]}"
-        saved = await workflow.execute_activity_method(
-            WorkspaceActivities.snapshot_workspace,
-            SnapshotRequest(workspace_id=request.workspace_id, vm_id=vm_id, snapshot_id=snapshot_id),
-            start_to_close_timeout=timedelta(minutes=10),
-            retry_policy=PROVIDER_RETRY,
-            summary="save workspace files",
-        )
-
-        self._stage = "releasing"
-        pool = workflow.get_external_workflow_handle(request.pool_workflow_id)
-        await pool.signal(WorkspacePoolWorkflow.release, ReleaseRequest(workspace_id=request.workspace_id, vm_id=vm_id))
-        self._stage = "released"
-        return LeaseOutcome(request.workspace_id, vm_id, restored_from, saved.snapshot_id, saved.files)

@@ -20,15 +20,21 @@ from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.service import RPCError, RPCStatusCode
 
 from ..config import Settings
-from ..domain import ResearchInput, ResearchOutcome, ToolCall, ToolResult
+from ..domain import ResearchInput, ResearchOutcome, ToolCall, ToolResult, research_job_id
 from ..store import AppStore, DeliveryRejectedError
 from .messages import approval_digest
 from .prompts import MAX_DELAY_SECONDS
 from .sample_data import DOCUMENTS
 
 RESEARCH_WAIT_SECONDS = 45
+
+
+def _submission_key(call: ToolCall) -> str:
+    """Name scheduled work after the tool call so a retry submits the same job."""
+    return hashlib.sha256(f"{call.turn_id}/{call.tool_use_id}".encode()).hexdigest()
 
 
 class ToolExecutor:
@@ -82,8 +88,7 @@ class ToolExecutor:
         temporal, queue = self._scheduling()
         from ..scheduling import schedule_briefing  # local import: scheduling imports the activities
 
-        # Named after this tool call, so a retried call can't submit a second briefing.
-        due = "chat-" + hashlib.sha256(f"{call.turn_id}/{call.tool_use_id}".encode()).hexdigest()[:10]
+        due = "chat-" + _submission_key(call)[:10]
         submitted = await schedule_briefing(temporal, call.user_id, due, timedelta(seconds=delay), task_queue=queue)
         return json.dumps(
             {
@@ -147,7 +152,7 @@ class ToolExecutor:
         delay = call.input.get("delay_seconds", 0)
         if isinstance(delay, bool) or not isinstance(delay, int) or not 0 <= delay <= MAX_DELAY_SECONDS:
             raise ToolInputError(f"delay_seconds must be an integer between 0 and {MAX_DELAY_SECONDS}")
-        key = hashlib.sha256(f"{call.turn_id}/{call.tool_use_id}".encode()).hexdigest()[:20]
+        key = _submission_key(call)[:20]
         check_id = f"portfolio-check-{call.user_id}-{key}"
         await start_portfolio_check(temporal, settings, call.user_id, check_id, delay=timedelta(seconds=delay))
         return json.dumps(
@@ -196,7 +201,7 @@ class ToolExecutor:
         from ..app import start_portfolio_summary
 
         temporal, settings = self._portfolio()
-        key = hashlib.sha256(f"{call.turn_id}/{call.tool_use_id}".encode()).hexdigest()[:20]
+        key = _submission_key(call)[:20]
         summary_id = f"portfolio-report-{call.user_id}-{key}"
         await start_portfolio_summary(temporal, settings, call.user_id, summary_id)
         return json.dumps(
@@ -217,13 +222,14 @@ class ToolExecutor:
         if self._temporal is None:
             raise ToolInputError("research is not available in this runtime")
         # A single tool call refers to one job, including after that job closes.
-        job_id = f"research-{call.turn_id}-{call.tool_use_id}"
+        job_id = research_job_id(call)
+        queue = self._settings.background_queue if call.reply_to and self._settings else self._research_queue
         try:
             await self._temporal.start_workflow(
                 "ResearchWorkflow",
-                ResearchInput(user_id=call.user_id, question=question),
+                ResearchInput(call.user_id, question, call.reply_to),
                 id=job_id,
-                task_queue=self._research_queue,
+                task_queue=queue,
                 id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
                 id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
             )
@@ -237,14 +243,30 @@ class ToolExecutor:
             raise ToolInputError(f"unknown job_id {job_id!r}")
         handle = self._temporal.get_workflow_handle(job_id, result_type=ResearchOutcome)
         try:
-            outcome = await asyncio.wait_for(handle.result(), timeout=RESEARCH_WAIT_SECONDS)
+            # The model can supply any ID. Check the original request before
+            # returning the answer or even the reason someone else's job failed.
+            first = await anext(handle.fetch_history_events(page_size=1))
+            start = first.workflow_execution_started_event_attributes
+            if start.workflow_type.name != "ResearchWorkflow":
+                raise ToolInputError("Unknown research job.")
+            (request,) = await self._temporal.data_converter.decode(start.input.payloads, [ResearchInput])
+            if request.user_id != call.user_id:
+                raise ToolInputError("Unknown research job.")
+            # The signal is recorded just before the job closes. If its Worker
+            # stops in that gap, let the collection Activity retry until it closes.
+            if request.reply_to:
+                outcome = await handle.result()
+            else:
+                outcome = await asyncio.wait_for(handle.result(), timeout=RESEARCH_WAIT_SECONDS)
+        except RPCError as err:
+            if err.status != RPCStatusCode.NOT_FOUND:
+                raise
+            raise ToolInputError("Unknown research job.") from err
         except TimeoutError:
             return json.dumps({"job_id": job_id, "status": "running"})
         except WorkflowFailureError as err:
             return json.dumps({"job_id": job_id, "status": "failed", "error": str(err.cause)})
-        return json.dumps(
-            {"job_id": job_id, "status": "completed", "summary": outcome.summary, "sources": outcome.sources}
-        )
+        return json.dumps({"job_id": job_id, "status": "completed", **outcome.__dict__})
 
     # -- tools with external effects -----------------------------------------
 

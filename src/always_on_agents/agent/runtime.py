@@ -14,9 +14,9 @@ from typing import Any
 
 from temporalio.exceptions import ApplicationError
 
-from ..domain import ModelRequest, ToolCall
+from ..domain import ModelRequest, ToolCall, ToolResult
 from ..llm import ModelClient
-from .messages import check_stop_reason, final_text, replayable, tool_result_block, tool_uses
+from .messages import check_stop_reason, final_text, replayable, tool_denial, tool_result_block, tool_uses
 from .tools import ToolExecutor
 
 
@@ -45,6 +45,14 @@ class AgentRuntime:
         user_id: str,
         turn_id: str,
     ) -> str:
+        async def run_tool(use: dict[str, Any]) -> ToolResult:
+            if denial := tool_denial(use, tools):
+                return denial
+            self.tools_called.append(use["name"])
+            return await self._tools.execute(
+                ToolCall(name=use["name"], input=use["input"], tool_use_id=use["id"], user_id=user_id, turn_id=turn_id)
+            )
+
         for _ in range(self._max_iterations):
             self._on_step(f"model call {self.model_calls + 1}")
             response = await self._model.complete(
@@ -58,21 +66,12 @@ class AgentRuntime:
             )
             self.model_calls += 1
             check_stop_reason(response)
-            messages.append({"role": "assistant", "content": replayable(response.content)})
-            uses = tool_uses(response.content)
+            content = replayable(response.content)
+            messages.append({"role": "assistant", "content": content})
+            uses = tool_uses(content)
             if not uses:
-                return final_text(response.content)
-            self._on_step("tools: " + ", ".join(u["name"] for u in uses))
-            self.tools_called += [u["name"] for u in uses]
-            results = await asyncio.gather(
-                *(
-                    self._tools.execute(
-                        ToolCall(
-                            name=u["name"], input=u["input"], tool_use_id=u["id"], user_id=user_id, turn_id=turn_id
-                        )
-                    )
-                    for u in uses
-                )
-            )
+                return final_text(content)
+            self._on_step("requested tools: " + ", ".join(u["name"] for u in uses))
+            results = await asyncio.gather(*(run_tool(u) for u in uses))
             messages.append({"role": "user", "content": [tool_result_block(r) for r in results]})
         raise ApplicationError("Agent exceeded its iteration limit.", type="AgentLoopLimit", non_retryable=True)

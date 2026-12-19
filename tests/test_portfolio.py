@@ -28,6 +28,30 @@ async def _check(client, settings, name="check-1", user="alice"):
     return await app.start_portfolio_check(client, settings, user, name)
 
 
+@pytest.mark.parametrize("submit", [app.start_portfolio_check, app.start_portfolio_summary])
+async def test_portfolio_retries_recover_only_matching_requests(client, settings, submit):
+    request_id = f"recover-{submit.__name__}"
+    first = await submit(client, settings, "alice", request_id)
+    original = (await first.describe()).run_id
+
+    # A client can lose the start response before a Worker even picks up the work.
+    retry = await submit(client, settings, "alice", request_id)
+    assert (await retry.describe()).run_id == original
+    with pytest.raises(ValueError, match="different request"):
+        await submit(client, settings, "bob", request_id)
+
+    async with running_workers(client, settings):
+        result = await first.result()
+
+    closed = await submit(client, settings, "alice", request_id)
+    assert (await closed.describe()).run_id == original
+    assert await closed.result() == result
+    with pytest.raises(ValueError, match="different request"):
+        await submit(client, settings, "bob", request_id)
+    with pytest.raises(ValueError, match="different request"):
+        await app.start_turn(client, settings, "alice", request_id)
+
+
 async def test_routine_findings_wait_for_a_report_and_files_survive(client, settings, store, workers):
     await app.ensure_pool(client, settings, FAST)
     first = await _check(client, settings)
@@ -312,13 +336,17 @@ async def test_two_schedules_have_independent_policies_and_are_editable(client, 
     assert [s["catchup_seconds"] for s in schedules] == [300, 21600]
     assert schedules[1]["when"] == "Daily at 07:30"
     await app.ensure_pool(client, settings, FAST)
+    # The Schedule carries the user ID. Each occurrence reads the current feed.
+    latest = {**example_snapshot(), "snapshot_id": "after-schedule-creation"}
+    store.set_portfolio_source("scheduled", latest)
     await client.get_schedule_handle(ids[0]).trigger()
 
     async def finding_saved():
         checks = store.portfolio_checks("scheduled")
         return checks if checks and checks[0]["finding"] else None
 
-    await eventually(finding_saved)
+    checks = await eventually(finding_saved)
+    assert checks[0]["context"]["snapshot"] == latest
     await client.get_schedule_handle(ids[1]).trigger()
 
     async def delivered():

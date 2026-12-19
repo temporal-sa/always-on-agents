@@ -91,6 +91,7 @@ class FakeModel:
         if self._latency:
             await asyncio.sleep(self._latency)
         handler = {
+            "personal": self._personal,
             "briefing": self._briefing,
             "session": self._session,
             "research": self._research,
@@ -98,6 +99,53 @@ class FakeModel:
             "portfolio": self._portfolio,
         }[request.purpose]
         return handler(request.messages)
+
+    def _personal(self, messages):
+        context = json.loads(messages[0]["content"])
+        event = context["event"]
+        source, text = event["source"], event["text"].lower()
+        plan = {"reply": "I’ll keep this in mind.", "attention": "notify"}
+        if source in ("start", "morning"):
+            plan["reply"] = (
+                "Maya needs a vendor recommendation before Friday’s decision. Dev confirmed a Saturday cutover. Northstar includes weekend support at $42k, within the $45k budget."
+            )
+        elif source == "research":
+            plan["reply"] = event["text"]
+        elif source == "follow_up":
+            plan["reply"] = "Your check-in is due. I haven’t seen a final decision yet."
+        elif source == "calendar":
+            plan["reply"] = "The decision moved up. You have 30 minutes to get Maya a recommendation."
+        elif source == "mail":
+            plan["reply"] = "Juniper now covers weekends at $40k, $2k less than Northstar. Maya needs your decision."
+        elif source in ("chat", "slack"):
+            plan.update(reply="I saved the team update for later.", attention="quiet")
+        elif "background" in text:
+            plan.update(reply="I’ll compare the evidence and bring the brief back here.", research=event["text"])
+        elif "track" in text or "check back" in text:
+            plan.update(
+                reply="I’ll check on the vendor decision in 30 minutes.",
+                goal_action="create",
+                goal_title="Vendor decision",
+                next_step="Check the weekend coverage and the deadline.",
+                minutes=30,
+            )
+        elif "maya@example.com" in text:
+            if any(s in text for s in ("allow", "block", "ask first")):
+                mode = "block" if "block" in text else ("ask" if "ask first" in text else "allow")
+                plan.update(
+                    reply="Please confirm the standing rule for Maya.",
+                    action="rule",
+                    mode=mode,
+                    recipient="maya@example.com",
+                )
+            else:
+                plan.update(
+                    reply="Here’s the note for Maya.",
+                    action="send" if text.startswith("send ") else "draft",
+                    recipient="maya@example.com",
+                    body="Maya, can you confirm weekend coverage before the vendor decision?",
+                )
+        return _text(json.dumps(plan))
 
     def _portfolio(self, messages: list[dict[str, Any]]) -> ModelResponse:
         context = json.loads(messages[0]["content"])
@@ -144,6 +192,19 @@ class FakeModel:
         h = _History(messages, start)
         also = f" Also noted: {' '.join(joined)}" if joined else ""
 
+        if text.startswith("[Research ready] "):
+            if not h.called("get_research_result"):
+                return _tool_calls(
+                    messages, [("get_research_result", {"job_id": text.removeprefix("[Research ready] ")})]
+                )
+            result = h.result_json("get_research_result") or {}
+            return _text(result.get("summary") or f"Research {result.get('status', 'failed')}.")
+        if text.lower().startswith("research "):
+            if not h.called("start_research"):
+                return _tool_calls(messages, [("start_research", {"question": text})])
+            job = h.result_json("start_research") or {}
+            return _text(f"Started {job['job_id']}." if job else "Could not start research.")
+
         if "portfolio" in text.lower():
             lower = text.lower()
             name = (
@@ -173,6 +234,16 @@ class FakeModel:
             note = text.split("Your note to yourself:", 1)[-1].split("\n", 1)[0].strip()
             quoted = re.search(r'"([^"]+)"', note)
             return _text(quoted.group(1) if quoted else f"Reminder: {note}")
+
+        if text == "Cancel that reminder.":
+            if not h.called("list_timers"):
+                return _tool_calls(messages, [("list_timers", {})])
+            timers = h.result_json("list_timers")
+            if len(timers) != 1:
+                return _text("No unique reminder to cancel.")
+            if not h.called("cancel_timer"):
+                return _tool_calls(messages, [("cancel_timer", {"timer_id": timers[0]["timer_id"]})])
+            return _text(h.result("cancel_timer")["content"])
 
         # The recurring weekly briefing.
         weekly = _weekly_request(text)

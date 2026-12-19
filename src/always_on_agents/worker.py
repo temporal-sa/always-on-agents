@@ -19,13 +19,18 @@ from temporalio.envconfig import ClientConfig
 from temporalio.worker import Worker
 
 from .activities.agent import AgentActivities
+from .activities.assistant import AssistantActivities
+from .activities.assistant_research import AssistantResearchActivities
 from .activities.memory import MemoryActivities
 from .activities.portfolio import PortfolioActivities
 from .activities.research import ResearchActivities
 from .activities.workspace import WorkspaceActivities
+from .agent.personal import RunTurn, model_turn
 from .config import Settings, load_dotenv
 from .llm import ModelClient, build_model, verify_model_access
 from .store import AppStore
+from .workflows.assistant import AssistantWorkflow
+from .workflows.assistant_research import AssistantResearchWorkflow
 from .workflows.briefing import BriefingTurnWorkflow, ResearchWorkflow
 from .workflows.memory import MemoryConsolidationWorkflow
 from .workflows.portfolio import PortfolioCheckWorkflow, PortfolioDeliveryWorkflow, PortfolioSummaryWorkflow
@@ -33,6 +38,8 @@ from .workflows.session import SessionWorkflow
 from .workflows.workspace import WorkspaceLeaseWorkflow, WorkspacePoolWorkflow
 
 WORKFLOWS = [
+    AssistantWorkflow,
+    AssistantResearchWorkflow,
     BriefingTurnWorkflow,
     ResearchWorkflow,
     MemoryConsolidationWorkflow,
@@ -59,6 +66,7 @@ def build_workers(
     executor: concurrent.futures.Executor,
     *,
     model: ModelClient | None = None,
+    run_turn: RunTurn | None = None,
 ) -> list[Worker]:
     """Workers for the given queues. ``model`` lets tests substitute a test double for the model."""
     store = AppStore(settings.data_dir)
@@ -68,13 +76,24 @@ def build_workers(
     memory = MemoryActivities(store, model)
     workspace = WorkspaceActivities(store, client, settings.pool_workflow_id)
     portfolio = PortfolioActivities(store, model)
+    personal = AssistantActivities(store, run_turn or model_turn(model))
+    helper = AssistantResearchActivities(store, model, client, settings)
     activities = [
+        personal.next_assistant_event,
+        personal.run_assistant_turn,
+        personal.save_assistant_turn,
+        helper.collect_evidence,
+        helper.synthesize_research,
+        helper.verify_research,
+        helper.archive_research,
+        helper.return_research,
         agent.run_briefing_turn,
         agent.call_model,
         agent.run_tool,
         agent.prepare_report_share,
         agent.deliver_message,
         agent.schedule_wakeup,
+        agent.cancel_wakeup,
         agent.wake_session,
         agent.record_interaction,
         research.gather_sources,

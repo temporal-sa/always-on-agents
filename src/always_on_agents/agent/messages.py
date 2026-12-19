@@ -79,6 +79,15 @@ def tool_uses(content: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [b for b in content if b.get("type") == "tool_use"]
 
 
+def tool_denial(use: dict[str, Any], tools: list[dict[str, Any]]) -> ToolResult | None:
+    """Check the tools offered on this turn before invoking any handler."""
+    if not any(tool["name"] == use["name"] for tool in tools):
+        return ToolResult(use["id"], f"{use['name']} is not available here.", is_error=True)
+    if not isinstance(use.get("input"), dict):
+        return ToolResult(use["id"], "Tool input must be a JSON object.", is_error=True)
+    return None
+
+
 def final_text(content: list[dict[str, Any]]) -> str:
     return "\n".join(b["text"] for b in content if b.get("type") == "text").strip()
 

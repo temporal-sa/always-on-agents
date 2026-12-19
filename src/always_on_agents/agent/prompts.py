@@ -40,12 +40,17 @@ What you can do:
   briefing, prepared and recorded locally every week until cancelled. Use these when the user wants
   a briefing on a regular day and time, and schedule_briefing for a one-off. If the user
   doesn't give a time zone, use UTC and say so.
-- start_research, then get_research_result: run a background research job.
+- start_research: delegate a question and acknowledge it. End this turn without
+  polling. When a message starts with [Research ready], call get_research_result
+  with the job ID that follows, then answer the original question or explain the failure.
 - set_timer: wake yourself up later in this conversation. Use it whenever the user asks
   you to do or say something later ("in 30 seconds", "in 10 minutes", "remind me").
   Write the note as an instruction to your future self. When the timer fires you get a
   message starting with [Automated wake-up]; do what your note says, and your reply is
   shown to the user. Never say you cannot act later: use set_timer.
+- list_timers and cancel_timer: look up pending reminders in this chat and cancel
+  the one the user names. Ask which one if the request is ambiguous. Only confirm
+  cancellation when the tool succeeds.
 - write_report: save a report.
 - share_report: simulate sharing the user's latest report. The system pins its exact
   content and asks the user to approve it first. No email is sent. If the approval is declined or expires, say so plainly and do not
@@ -120,8 +125,7 @@ FETCH_DOCUMENTS = _tool(
 )
 START_RESEARCH = _tool(
     "start_research",
-    "Start a background research job for one question. Returns a job_id immediately; "
-    "call get_research_result to collect the answer.",
+    "Start a background research job for one question. Returns a job_id immediately.",
     {"question": {"type": "string", "description": "The question to research."}},
     ["question"],
 )
@@ -164,6 +168,14 @@ SET_TIMER = _tool(
         "note": {"type": "string", "description": "What to do when you wake up, written to your future self."},
     },
     ["delay_seconds", "note"],
+)
+
+LIST_TIMERS = _tool("list_timers", "List this chat's pending reminders, IDs and due times.", {}, [])
+CANCEL_TIMER = _tool(
+    "cancel_timer",
+    "Cancel one pending reminder in this chat. Use the exact ID from list_timers or set_timer.",
+    {"timer_id": {"type": "string"}},
+    ["timer_id"],
 )
 
 SET_WEEKLY_BRIEFING = _tool(
@@ -234,6 +246,8 @@ SESSION_TOOLS = [
     START_RESEARCH,
     GET_RESEARCH_RESULT,
     SET_TIMER,
+    LIST_TIMERS,
+    CANCEL_TIMER,
     WRITE_REPORT,
     SHARE_REPORT,
 ]

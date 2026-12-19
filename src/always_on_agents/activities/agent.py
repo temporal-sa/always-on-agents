@@ -1,20 +1,12 @@
-"""Activities for agent turns.
+"""Two ways to run the same briefing agent.
 
-Two integration styles share these:
+* One Standalone Activity wraps the entire loop in run_briefing_turn.
+  A retry before delivery can repeat model calls. After a committed
+  delivery the Activity reads a receipt and returns the original reply.
+* In workflows/agent_loop.py each call_model and run_tool Activity has
+  its own result in Temporal history. A failed write retries separately.
 
-* Coarse: ``run_briefing_turn`` wraps a whole agent turn. It is the job the
-  scheduling helper submits as a Standalone Activity (now or after a delay).
-* Fine-grained: ``call_model`` and ``run_tool`` are single operations that a
-  Workflow strings together, so Temporal records each result separately.
-
-An Activity is where anything non-deterministic belongs: model calls, tools,
-email, the clock. Temporal retries an Activity that fails or whose worker
-dies, so each one here is written to be safe to run twice. A delivery is keyed
-by message id and a report by turn id, so a second attempt finds the first
-attempt's work instead of repeating it.
-
-The ``maybe_fail`` calls are fault points for the recovery drills. They do
-nothing unless a drill turns them on.
+The recovery drills use maybe_fail to interrupt both paths at known points.
 """
 
 from __future__ import annotations
@@ -23,7 +15,8 @@ import asyncio
 from datetime import timedelta
 
 from temporalio import activity
-from temporalio.client import Client
+from temporalio.client import ActivityFailureError, Client
+from temporalio.exceptions import ApplicationError, CancelledError
 from temporalio.service import RPCError, RPCStatusCode
 
 from ..agent.messages import (
@@ -48,7 +41,7 @@ from ..domain import (
     WakeUp,
 )
 from ..llm import ModelClient
-from ..store import AppStore
+from ..store import AppStore, DeliveryRejectedError
 from .heartbeat import heartbeating
 
 # Chat sends small batches to memory. Later briefings read the last published
@@ -65,8 +58,8 @@ class AgentActivities:
         self._settings = settings
 
     def _tools(self) -> ToolExecutor:
-        # Research jobs run on the same task queue as the turn that started them;
-        # scheduled briefings go to the scheduled queue.
+        # Chat can delegate to the background queue. Briefings collect
+        # research inline on their own queue.
         return ToolExecutor(
             self._store, self._temporal, activity.info().task_queue, self._settings.scheduled_queue, self._settings
         )
@@ -78,12 +71,19 @@ class AgentActivities:
         """Run one complete briefing turn, then deliver it.
 
         The Activity ID (for example ``briefing-alice-2026-11-23``) names the
-        turn, so the report and the delivery are keyed to it and a retry never
-        produces a second report or a second email. A retry does repeat the
-        model and tool calls, because Temporal records only this Activity's
-        completion.
+        turn. Before delivery commits, a retry repeats the agent loop. After
+        it commits, the local provider can return the original result even
+        if the Worker stopped before reporting completion to Temporal.
         """
-        turn_id = activity.info().activity_id
+        try:
+            return await self._run_briefing(user_id, activity.info().activity_id)
+        except DeliveryRejectedError as err:
+            raise ApplicationError(str(err), non_retryable=True) from err
+
+    async def _run_briefing(self, user_id: str, turn_id: str) -> TurnOutcome:
+        prior = await asyncio.to_thread(self._store.delivered_briefing, turn_id, user_id)
+        if prior is not None:
+            return prior
         progress = {"step": "starting"}
         runtime = AgentRuntime(self._model, self._tools(), on_step=lambda step: progress.update(step=step))
         # Heartbeat in the background, so a slow model call is not mistaken for
@@ -98,11 +98,16 @@ class AgentActivities:
                 turn_id=turn_id,
             )
         report_id = turn_id if "write_report" in runtime.tools_called else None
-        delivered = await asyncio.to_thread(
+        await asyncio.to_thread(
             self._deliver,
             DeliveryRequest(message_id=f"{turn_id}:delivery", user_id=user_id, body=reply, report_id=report_id),
+            model_calls=runtime.model_calls,
         )
-        return TurnOutcome(turn_id, report_id, reply, runtime.model_calls, delivered)
+        # Another attempt may have delivered first. The receipt identifies the winning reply.
+        receipt = await asyncio.to_thread(self._store.delivered_briefing, turn_id, user_id)
+        if receipt is None:
+            raise DeliveryRejectedError("the briefing receipt is missing")
+        return receipt
 
     # -- fine-grained: one Activity per operation ---------------------------
 
@@ -139,8 +144,12 @@ class AgentActivities:
 
     @activity.defn
     def deliver_message(self, request: DeliveryRequest) -> bool:
-        """Deliver once per message_id. Returns False if it was already delivered."""
-        return self._deliver(request)
+        """A matching prior delivery also means the requested message reached the outbox."""
+        try:
+            self._deliver(request, require_match=True)
+        except DeliveryRejectedError as err:
+            raise ApplicationError(str(err), non_retryable=True) from err
+        return True
 
     # -- the agent's timer tool ---------------------------------------------
 
@@ -152,6 +161,24 @@ class AgentActivities:
         return await schedule_wakeup(
             self._temporal, wake, timedelta(seconds=delay_seconds), task_queue=self._settings.scheduled_queue
         )
+
+    @activity.defn
+    async def cancel_wakeup(self, timer_id: str) -> bool:
+        """Confirm cancellation before telling the user the reminder is gone."""
+        job = self._temporal.get_activity_handle(f"timer-{timer_id}")
+        try:
+            await job.cancel()
+        except RPCError as err:
+            if err.status != RPCStatusCode.FAILED_PRECONDITION:
+                raise
+            # Already terminal, possibly because our previous attempt succeeded.
+        try:
+            await job.result()
+        except ActivityFailureError as err:
+            if isinstance(err.cause, CancelledError):
+                return True
+            raise
+        return False  # The wake-up won the race.
 
     @activity.defn
     async def wake_session(self, wake: WakeUp) -> str:
@@ -192,14 +219,20 @@ class AgentActivities:
             max_wait=CHAT_MEMORY_MAX_WAIT,
         )
 
-    def _deliver(self, request: DeliveryRequest) -> bool:
+    def _deliver(
+        self, request: DeliveryRequest, *, model_calls: int | None = None, require_match: bool = False
+    ) -> None:
         self._store.maybe_fail("deliver")
-        body = request.body
-        if request.report_id:
-            report = self._store.get_report(request.report_id)
-            if report:
-                body = f"{body}\n\n{report['body']}"
-        sent = self._store.deliver(request.message_id, request.user_id, request.channel, body)
+        sent = self._store.deliver(
+            request.message_id,
+            request.user_id,
+            request.channel,
+            request.body,
+            report_id=request.report_id,
+            model_calls=model_calls,
+            require_match=require_match,
+        )
         attempt = activity.info().attempt if activity.in_activity() else 1
         self._store.log_op("deliver", request.message_id, attempt, "sent" if sent else "duplicate suppressed")
-        return sent
+        if sent:
+            self._store.maybe_fail("after_delivery")

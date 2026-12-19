@@ -1,21 +1,17 @@
-"""Application-side entry points: what an API server or chat backend would call.
+"""Start work and handle retries for the Session lab and CLI examples.
 
-These are thin. They record what the application owns (its database rows) and
-hand the rest to Temporal: start or signal a Workflow, send an Update, read a
-Query. None of them waits for the work itself to finish.
+The application owns its database rows. Temporal owns execution. Choose
+the duplicate handling that matches the request.
 
-Most of what makes them safe is in the Workflow ID and the conflict policy:
-
-* ``USE_EXISTING``: "make sure it is running". Starting twice is harmless
-  (``ensure_pool``, portfolio submissions).
-* ``FAIL``: "start one, and tell me if one is already running"
-  (``consolidate_now``).
-* Signal-with-start: "deliver this, starting the Workflow if needed"
-  (``notify_consolidation``).
+* A turn, check or summary has one result. Recover it only for the same input.
+* The pool is shared. USE_EXISTING keeps the current pool running.
+* An explicit memory flush returns False when consolidation is already running.
+* A new interaction signals consolidation, starting it if necessary.
 """
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 from temporalio.client import Client, WorkflowExecutionStatus, WorkflowHandle
@@ -47,18 +43,40 @@ from .workflows.portfolio import PortfolioCheckWorkflow, PortfolioSummaryWorkflo
 from .workflows.session import SessionWorkflow
 from .workflows.workspace import WorkspaceLeaseWorkflow, WorkspacePoolWorkflow, lease_workflow_id
 
+
+async def _recover_submission(
+    client: Client, workflow_type: type, conflict: WorkflowAlreadyStartedError, request: object
+) -> WorkflowHandle:
+    """A repeated ID may belong to another owner or even a different kind of work."""
+    # The start event is available even after completion or with no Worker online.
+    existing = client.get_workflow_handle_for(workflow_type.run, conflict.workflow_id, run_id=conflict.run_id)
+    first = await anext(existing.fetch_history_events(page_size=1))
+    start = first.workflow_execution_started_event_attributes
+    if start.workflow_type.name == workflow_type.__name__:
+        (original,) = await client.data_converter.decode(start.input.payloads, [type(request)])
+        if original == request:
+            return existing
+    raise ValueError("This Workflow ID already names a different request.") from None
+
+
 # -- interactive turns --------------------------------------------------------
 
 
 async def start_turn(
     client: Client, settings: Settings, user_id: str, turn_id: str, *, deliver: bool = True
 ) -> WorkflowHandle[BriefingTurnWorkflow, TurnOutcome]:
-    return await client.start_workflow(
-        BriefingTurnWorkflow.run,
-        BriefingTurnInput(user_id=user_id, deliver=deliver),
-        id=turn_id,
-        task_queue=settings.interactive_queue,
-    )
+    """A repeated request can recover its result, including after the turn closes."""
+    request = BriefingTurnInput(user_id=user_id, deliver=deliver)
+    try:
+        return await client.start_workflow(
+            BriefingTurnWorkflow.run,
+            request,
+            id=turn_id,
+            task_queue=settings.interactive_queue,
+            id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+        )
+    except WorkflowAlreadyStartedError as err:
+        return await _recover_submission(client, BriefingTurnWorkflow, err, request)
 
 
 # -- portfolio submissions -----------------------------------------------------
@@ -68,33 +86,33 @@ async def start_portfolio_check(
     client: Client, settings: Settings, user_id: str, check_id: str, *, delay: timedelta = timedelta(0)
 ) -> WorkflowHandle[PortfolioCheckWorkflow, PortfolioCheckOutcome]:
     await ensure_pool(client, settings)
+    request = PortfolioCheckInput(user_id, settings.pool_workflow_id)
     try:
         return await client.start_workflow(
             PortfolioCheckWorkflow.run,
-            PortfolioCheckInput(user_id, settings.pool_workflow_id),
+            request,
             id=check_id,
             task_queue=settings.scheduled_queue,
             memo={"user_id": user_id},
             start_delay=delay,
-            id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
             id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
         )
-    except WorkflowAlreadyStartedError:
-        return client.get_workflow_handle(check_id, result_type=PortfolioCheckOutcome)
+    except WorkflowAlreadyStartedError as err:
+        return await _recover_submission(client, PortfolioCheckWorkflow, err, request)
 
 
 async def start_portfolio_summary(client: Client, settings: Settings, user_id: str, summary_id: str) -> WorkflowHandle:
+    request = PortfolioSummaryInput(user_id)
     try:
         return await client.start_workflow(
             PortfolioSummaryWorkflow.run,
-            PortfolioSummaryInput(user_id),
+            request,
             id=summary_id,
             task_queue=settings.scheduled_queue,
-            id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
             id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
         )
-    except WorkflowAlreadyStartedError:
-        return client.get_workflow_handle(summary_id, result_type=str)
+    except WorkflowAlreadyStartedError as err:
+        return await _recover_submission(client, PortfolioSummaryWorkflow, err, request)
 
 
 # -- memory --------------------------------------------------------------------
@@ -116,7 +134,7 @@ async def record_interaction(
     If the notification fails, the interaction is still unprocessed in the
     database, and the next batch picks it up.
     """
-    interaction_id = store.record_interaction(user_id, text)
+    interaction_id = await asyncio.to_thread(store.record_interaction, user_id, text)
     await notify_consolidation(client, settings, user_id, interaction_id, batch_size=batch_size, max_wait=max_wait)
     return interaction_id
 

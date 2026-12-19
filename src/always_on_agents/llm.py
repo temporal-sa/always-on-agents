@@ -1,34 +1,26 @@
-"""The model clients: Claude (Claude API or Amazon Bedrock) and OpenAI.
+"""Build one model client per target and route each Activity request by purpose.
 
-``AGENT_MODEL_PROVIDER`` picks one, and ``build_model`` returns it. Every
-client has the same one-method shape, ``complete(ModelRequest) ->
-ModelResponse``, so Activities and Workflows never know which provider
-answered. The conversation is kept in the Claude Messages format throughout,
-and the OpenAI adapter (``llm_openai.py``) translates at the edge.
+Each client accepts the same Claude Messages conversation and returns a
+ModelResponse. Adapters translate to the provider's format at the edge.
 
-Every client is called only from Activities. Retries belong to Temporal, so
-each SDK client is created with ``max_retries=0`` and errors are classified
-into retryable and non-retryable ``ApplicationError``s.
-
-Why not let the SDK retry too? Two retry layers multiply. With the SDK's
-default of two retries, ten Temporal attempts could make thirty calls, and
-Temporal's history would show only ten. With one layer, the Activity's retry
-policy is the whole story. A rate limit's ``retry-after`` becomes
-``next_retry_delay``, so Temporal waits exactly as long as the API asked.
+Temporal owns retries. Disabling SDK retries avoids multiplying API
+calls inside each Activity attempt. A provider's retry-after header becomes the
+next_retry_delay on the ApplicationError.
 """
 
 from __future__ import annotations
 
-import asyncio
 import os
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
-from temporalio import activity
+import httpx
 from temporalio.exceptions import ApplicationError
 
-from .config import Settings
+from .config import ModelTarget, Settings
 from .domain import ModelRequest, ModelResponse
+from .routing import ModelRouter
 from .store import AppStore
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -48,40 +40,64 @@ class ModelClient(Protocol):
 
 
 def build_model(settings: Settings, store: AppStore, client: ModelClient | None = None) -> ModelClient:
-    """The model every Activity uses, with each call recorded in the operation log."""
-    # agent(invariant): the app always runs on real models, from the configured provider. ``client`` exists
-    # only for tests/fake_model.py. Don't add a scripted, offline, or mock model; the owner
-    # removed one on purpose.
-    return LoggedModel(client or provider_model(settings), store)
+    """All built-in Activities share the router. Tests can inject a single isolated model."""
+    clients = {
+        target: client if client is not None else provider_model(settings, target) for target in settings.model_targets
+    }
+    return ModelRouter(settings.model_routes, clients, store)
 
 
-def provider_model(settings: Settings) -> ModelClient:
-    if settings.model_provider == "bedrock":
-        return ClaudeModel.on_bedrock(settings.bedrock_model)
-    if settings.model_provider == "openai":
+def provider_model(settings: Settings, target: ModelTarget | None = None) -> ModelClient:
+    target = target or ModelTarget(settings.model_provider, settings.model_id)
+    if target.provider == "bedrock":
+        return ClaudeModel.on_bedrock(target.model)
+    if target.provider == "openai":
         from .llm_openai import OpenAIModel  # local import: llm_openai imports this module
 
-        return OpenAIModel(settings.openai_model)
-    return ClaudeModel(settings.claude_model)
+        return OpenAIModel(target.model)
+    if target.provider == "ollama":
+        from .llm_ollama import OllamaModel
+
+        return OllamaModel(target.model, settings.ollama_url)
+    return ClaudeModel(target.model)
 
 
 async def verify_model_access(settings: Settings) -> str:
-    """Fail fast at worker start: check credentials and the model without paying for a call.
+    """Check each selected provider before polling. No inference or model downloads."""
+    verified = []
+    local = None
+    for target in settings.model_targets:
+        if target.provider == "openai":
+            name = await _verify_openai(target.model)
+        elif target.provider == "bedrock":
+            name = _verify_bedrock(target.model)
+        elif target.provider == "ollama":
+            if local is None:
+                local = await _installed_models(settings.ollama_url)
+            if target.model not in local and f"{target.model}:latest" not in local:
+                raise SystemExit(f"{target.model} is not installed locally. Check 'ollama list' and AGENT_OLLAMA_URL.")
+            name = str(target)
+        else:
+            name = await _verify_claude_api(target.model)
+        verified.append(name)
+    return ", ".join(verified)
 
-    Returns a description of the model for the startup log.
-    """
-    if settings.model_provider == "openai":
-        return await _verify_openai(settings.openai_model)
-    if settings.model_provider == "bedrock":
-        return _verify_bedrock(settings.bedrock_model)
-    return await _verify_claude_api(settings.claude_model)
+
+async def _installed_models(url: str) -> set[str]:
+    try:
+        async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+            response = await client.get(url + "/api/tags")
+            response.raise_for_status()
+            return {item["name"] for item in response.json()["models"] if not item.get("remote_host")}
+    except (httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
+        raise SystemExit("Could not list local models. Start Ollama and check AGENT_OLLAMA_URL.") from exc
 
 
 async def _verify_claude_api(model_id: str) -> str:
     import anthropic
 
     try:
-        model = await anthropic.AsyncAnthropic(max_retries=2).models.retrieve(model_id)
+        model = await anthropic.AsyncAnthropic(max_retries=0).models.retrieve(model_id)
     except (TypeError, anthropic.AuthenticationError, anthropic.PermissionDeniedError) as err:
         raise SystemExit(
             "No working Claude credentials. Set ANTHROPIC_API_KEY in .env (see .env.example) "
@@ -113,7 +129,7 @@ async def _verify_openai(model_id: str) -> str:
     import openai
 
     try:
-        client = openai.AsyncOpenAI(max_retries=2)
+        client = openai.AsyncOpenAI(max_retries=0)
     except openai.OpenAIError as err:  # raised when no API key is configured
         raise SystemExit("No OpenAI API key. Set OPENAI_API_KEY in .env (see .env.example).") from err
     try:
@@ -123,6 +139,20 @@ async def _verify_openai(model_id: str) -> str:
     except openai.NotFoundError as err:
         raise SystemExit(f"Model {model_id!r} is not available to these OpenAI credentials.") from err
     return f"{model.id} on OpenAI"
+
+
+def retry_delay(value: str | None) -> timedelta | None:
+    """Honor a Retry-After delay or HTTP date. Bad headers leave backoff to Temporal."""
+    if not value:
+        return None
+    try:
+        delay = timedelta(seconds=float(value))
+    except (ValueError, OverflowError):
+        try:
+            delay = parsedate_to_datetime(value) - datetime.now(UTC)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return delay if timedelta(0) < delay <= timedelta(days=365) else None
 
 
 def api_error(sdk: Any, err: Exception, service: str) -> ApplicationError:
@@ -138,8 +168,7 @@ def api_error(sdk: Any, err: Exception, service: str) -> ApplicationError:
         if getattr(err, "code", None) == "insufficient_quota":
             # OpenAI's out-of-credit error is a 429 too, but waiting won't fix it.
             return ApplicationError(f"{service} quota exhausted: {err}", type="InsufficientQuota", non_retryable=True)
-        retry_after = err.response.headers.get("retry-after")
-        delay = timedelta(seconds=float(retry_after)) if retry_after else None
+        delay = retry_delay(err.response.headers.get("retry-after"))
         return ApplicationError(f"Rate limited: {err}", type="RateLimitError", next_retry_delay=delay)
     if isinstance(err, sdk.APIStatusError):
         retryable = err.status_code >= 500 or err.status_code in (408, 409)
@@ -148,19 +177,6 @@ def api_error(sdk: Any, err: Exception, service: str) -> ApplicationError:
         )
     # Connection errors and timeouts: the next attempt may well get through.
     return ApplicationError(f"Could not reach the {service}: {err}", type=name)
-
-
-class LoggedModel:
-    """Records every model call in the operation log so drills can count repeats."""
-
-    def __init__(self, inner: ModelClient, store: AppStore) -> None:
-        self._inner = inner
-        self._store = store
-
-    async def complete(self, request: ModelRequest) -> ModelResponse:
-        attempt = activity.info().attempt if activity.in_activity() else 1
-        await asyncio.to_thread(self._store.log_op, "model_call", request.log_key, attempt, request.purpose)
-        return await self._inner.complete(request)
 
 
 # ---------------------------------------------------------------------------

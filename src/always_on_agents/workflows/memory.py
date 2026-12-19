@@ -1,24 +1,13 @@
-"""Memory consolidation: batch new interactions, prepare a revision, publish it.
+"""Consolidate Session lab interactions into a new memory revision.
 
-* New interactions arrive as signals (via signal-with-start on the fixed ID
-  ``memory-consolidation-{user_id}``). The Workflow waits durably until either
-  ``batch_size`` interactions have arrived or ``max_wait_seconds`` have passed
-  since the first one.
-* Preparation (one Activity) snapshots the batch, runs the model pass,
-  validates the proposal, and saves it.
-* Publication (another Activity) commits the saved proposal and the record of
-  which interactions it covers in one transaction. If the memory database is
-  down, publication retries on its own, from the saved proposal, without a new
-  model call. If retries run out, the Workflow asks an operator and waits.
+Signal-With-Start wakes the user's Workflow. It batches interactions until
+the count or time limit is reached. Preparation pins the inputs and saves a
+validated model proposal. Publication commits that proposal and marks the
+covered interactions in one transaction.
 
-The idea to take away: save the expensive result before the risky step. The
-model pass is slow and costs money; the database write is cheap but can fail.
-Because the proposal is saved first, a database outage costs retries of the
-write, never a second model pass, and the batch ID makes every step safe to
-repeat.
-
-See it happen: recovery drill 4 in the README, or the Memory and Operations
-pages in the web UI.
+If publication fails, the Workflow retries the write using the saved
+proposal. After retries run out it asks an operator for help and waits.
+Try recovery drill 4 in docs/reference.md.
 """
 
 from __future__ import annotations

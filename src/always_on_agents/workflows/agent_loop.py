@@ -1,27 +1,14 @@
-"""The agent loop in Workflow code: the fine-grained integration.
+"""Let Temporal record each model and tool result independently.
 
-An agent turn alternates between asking the model what to do and doing it.
-Here the loop itself is Workflow code, and every model call and every tool
-call is its own Activity, so Temporal records each result in the Workflow's
-history. If the worker dies at step five, recovery replays steps one to four
-from that history (no new model calls, no repeated tools) and carries on from
-there. The model still chooses every next step; Temporal remembers the
-choices it already made.
+The model chooses the next step inside an Activity. During replay the
+Workflow reads the recorded result and makes the same tool calls. Only
+an in-flight call whose completion was lost may have to run again.
 
-Compare the coarse integration, ``run_briefing_turn`` in
-``activities/agent.py``: one Activity wraps the whole loop, so a retry repeats
-everything inside it. That is simpler, and fine when a turn is cheap.
+Independent tools run in parallel. The caller supplies an approval gate
+for tools that need consent. Briefings supply no gate and refuse those tools.
 
-What to notice:
-
-* The model's reply is an Activity result. That is what makes the loop
-  deterministic on replay, even though the model itself is not.
-* Tools that affect other people go through an approval gate that the calling
-  Workflow supplies. The briefing Workflow supplies none, so they are refused.
-* Independent tool calls run in parallel with ``asyncio.gather``. That is safe
-  in Workflow code: Temporal's event loop schedules them deterministically.
-
-See it happen: recovery drills 2 and 3 in the README.
+Compare this loop with run_briefing_turn in activities/agent.py using
+recovery drills 2 and 3 in docs/reference.md.
 """
 
 from __future__ import annotations
@@ -46,6 +33,7 @@ with workflow.unsafe.imports_passed_through():
         final_text,
         replayable,
         require_payload_budget,
+        tool_denial,
         tool_result_block,
         tool_uses,
         trim_completed_turns,
@@ -139,8 +127,11 @@ class WorkflowAgentLoop:
             check_stop_reason(response)
             if self._bounded_context:
                 require_payload_budget(response, ACTIVITY_RESULT_BYTES, "Model response")
-            messages.append({"role": "assistant", "content": replayable(response.content)})
-            uses = tool_uses(response.content)
+            assistant = replayable(response.content)
+            messages.append({"role": "assistant", "content": assistant})
+            # Older histories may already contain Activities for a discarded or unadvertised call.
+            enforce_policy = workflow.patched("agent-dispatch-advertised-tools-v1")
+            uses = tool_uses(assistant if enforce_policy else response.content)
             if self._bounded_context and len(uses) > 8:
                 raise ApplicationError(
                     "This sample permits at most 8 tool calls per model response.",
@@ -148,9 +139,8 @@ class WorkflowAgentLoop:
                     non_retryable=True,
                 )
             if not uses:
-                return final_text(response.content)
-            self.tools_called += [u["name"] for u in uses]
-            results = await asyncio.gather(*(self._run_tool(u) for u in uses))
+                return final_text(assistant)
+            results = await asyncio.gather(*(self._run_tool(u, enforce_policy=enforce_policy) for u in uses))
             content = [tool_result_block(r) for r in results]
             if self._drain_joined:
                 # Messages that joined this turn while tools ran.
@@ -160,7 +150,10 @@ class WorkflowAgentLoop:
             messages.append({"role": "user", "content": content})
         raise ApplicationError("Agent exceeded its iteration limit.", type="AgentLoopLimit", non_retryable=True)
 
-    async def _run_tool(self, use: dict[str, Any]) -> ToolResult:
+    async def _run_tool(self, use: dict[str, Any], *, enforce_policy: bool) -> ToolResult:
+        if enforce_policy and (denial := tool_denial(use, self._tools)):
+            return denial
+        self.tools_called.append(use["name"])
         call = ToolCall(
             name=use["name"], input=use["input"], tool_use_id=use["id"], user_id=self._user_id, turn_id=self._turn_id
         )

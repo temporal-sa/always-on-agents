@@ -1,10 +1,21 @@
 # Always-on agents on Temporal
 
-> A runnable Temporal reference implementation, in Python, of the article's always-on portfolio assistant: hourly checks, saved findings, morning reports, and independent urgent alerts. It runs analysis code in restored workspaces, remembers user preferences, and keeps approvals with the conversation. Holdings, quotes, compute, and email use local example adapters; model interpretation always uses the configured real provider. A separate briefing example compares whole-turn and per-call recovery boundaries.
+> One ongoing personal assistant per owner. Inbox, calendar and chat events, owner requests, scheduled check-ins and research results all enter the same conversation. Run the local recovery exercise without a model key. The interactive worker uses a real provider.
 
 Each entry below names one durable-execution pattern, the Temporal API that implements it, and the file that shows it. The code comments explain the reasoning. Lines tagged `agent(invariant|trade-off|constraint)` state rules that must hold when the code changes.
 
-- [Quickstart](README.md#quickstart): Start the local Temporal server, worker, and browser app. Configure a model provider before running the worker.
+- [Quickstart](README.md#quickstart) exercises a real Temporal server, worker replacement, deduplication and replay without model credentials.
+- [Interactive app](README.md#try-the-assistant) starts the server, worker and web app together with a real model. The [architecture](README.md#what-wakes-a-conversation) maps automations, agent and compute to their source files.
+
+## Personal assistant
+
+- [Bring an existing agent](docs/use-a-pattern.md) explains the callback, isolated task queue, incoming events and effect boundaries.
+- [assistant.py](src/always_on_agents/assistant.py) saves each source event before Signal-With-Start. A duplicate repairs a missed wake.
+- [AssistantWorkflow](src/always_on_agents/workflows/assistant.py) serializes the owner's turns, wakes on a signal or timer and rolls over after 50 events.
+- [inbox.py](src/always_on_agents/inbox.py) owns local receipts, schedules, goals, exact draft approvals and standing permissions.
+- [AssistantResearchWorkflow](src/always_on_agents/workflows/assistant_research.py) records the evidence, synthesis and verification separately. It leases a workspace for the archive and returns through the inbox.
+- [Slack setup](docs/slack.md) describes owner DMs and optional read-only channel monitoring.
+- [Reference examples](docs/reference.md) describe the separate Session lab, portfolio, briefing, memory and workspace examples.
 
 ## Scheduling
 
@@ -12,16 +23,18 @@ Each entry below names one durable-execution pattern, the Temporal API that impl
 - [app.py: start_portfolio_check](src/always_on_agents/app.py): A check now or with a delayed Workflow start. Stable caller IDs return the existing run. Multi-step recovery is the reason to use a Workflow here; the Standalone Activity helper remains the smaller alternative.
 - [scheduling.py: schedule_briefing](src/always_on_agents/scheduling.py): Runs work now or later through one path. `Client.start_activity` starts a Standalone Activity, with `start_delay` holding it until it is due, so the application needs no timer table or poller. `ActivityIDReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY` stops a second submission of the same briefing.
 - [scheduling.py: set_weekly_briefing_schedule](src/always_on_agents/scheduling.py): A recurring Temporal Schedule. It uses a `ScheduleCalendarSpec` with a `comment` and an IANA time zone, and `ScheduleOverlapPolicy.SKIP`. It is created with `create_schedule` and moved with `ScheduleHandle.update`.
-- [workflows/session.py: SessionWorkflow._set_timer](src/always_on_agents/workflows/session.py): The agent's own timer tool. It submits a delayed Standalone Activity that later signals the session Workflow. Retrying a submission reuses the timer ID even after the Activity finishes.
+- [workflows/session.py: SessionWorkflow._set_timer](src/always_on_agents/workflows/session.py) schedules a delayed Standalone Activity. Chat can list and cancel reminders. Only a pending timer can queue a wake-up, and cancellation checks the delayed job's outcome.
 
 ## Agent loop and recovery
 
 - [workflows/portfolio.py: PortfolioCheckWorkflow](src/always_on_agents/workflows/portfolio.py): Fixed code steps around a recorded model Activity. Claim an exclusive workspace, restore, pin input, calculate, interpret, save a finding, snapshot, release. Cleanup also runs on analysis failure.
 - [activities/portfolio.py](src/always_on_agents/activities/portfolio.py): Input preparation, real-model structured findings, idempotent persistence, and delivery. [agent/portfolio.py](src/always_on_agents/agent/portfolio.py) contains synthetic inputs, calculations, the prompt, and schema.
-- [activities/agent.py: run_briefing_turn](src/always_on_agents/activities/agent.py): Coarse integration. One Activity wraps a whole agent turn, so a retry repeats every model and tool call. Heartbeats run in the background.
+- [activities/agent.py: run_briefing_turn](src/always_on_agents/activities/agent.py): Coarse integration. One Activity wraps a whole agent turn, so a failure before commit can repeat model and tool calls. A committed delivery receipt lets a retry return the original outcome. Heartbeats run in the background.
 - [workflows/agent_loop.py: WorkflowAgentLoop](src/always_on_agents/workflows/agent_loop.py): Fine-grained integration. Workflow code runs the loop, and each model call and tool call is its own Activity, so replay reuses results that were already recorded.
-- [workflows/briefing.py: ResearchWorkflow](src/always_on_agents/workflows/briefing.py): A Workflow implementing a long-running tool. The tool returns a job ID at once and reuses it on retries, including after the job ends.
-- [llm.py](src/always_on_agents/llm.py): Model clients for the Claude API and Amazon Bedrock (`AsyncAnthropicBedrockMantle`), selected by `AGENT_MODEL_PROVIDER`. Each uses `max_retries=0`, so Temporal owns retries. Errors become retryable or non-retryable `ApplicationError`, and a rate limit sets `next_retry_delay` from the `retry-after` header.
+- [workflows/briefing.py: ResearchWorkflow](src/always_on_agents/workflows/briefing.py) runs a long tool. Briefings collect its result inline. Chat reserves a follow-up turn, runs research on the background queue, and consumes the job ID once on signal. [Walkthrough](docs/reference.md#what-wakes-a-conversation)
+- [routing.py](src/always_on_agents/routing.py) chooses a model per task and checks the previous attempt for a recorded outage. [Model routing](docs/reference.md#model-routing) explains the six routes and optional backups.
+- [llm_ollama.py](src/always_on_agents/llm_ollama.py) uses local models for structured output, tool calls and conversation.
+- [llm.py](src/always_on_agents/llm.py) creates one client per configured target, including the Claude API and Amazon Bedrock (`AsyncAnthropicBedrockMantle`). Each uses `max_retries=0`, so Temporal owns retries. Errors become retryable or non-retryable `ApplicationError`, and a rate limit sets `next_retry_delay` from the `retry-after` header.
 - [llm_openai.py](src/always_on_agents/llm_openai.py): OpenAI models through the Responses API, with `store=False`. The adapter translates the Claude-format conversation kept in Workflow state to and from Responses API items, and carries encrypted reasoning items between calls.
 
 ## Delivery independently of analysis
@@ -58,7 +71,7 @@ Each entry below names one durable-execution pattern, the Temporal API that impl
 ## Testing
 
 - [tests/conftest.py](tests/conftest.py): Tests run against `WorkflowEnvironment.start_local`. `assert_replays` replays each Workflow's history with `Replayer` to catch non-determinism.
-- [README.md: Recovery drills](README.md): Fault injection and an operation log show what repeats after a crash and what doesn't.
+- [Recovery drills](docs/reference.md#recovery-drills) use fault injection and the operation log to show which steps repeat after a crash.
 
 ## Optional
 

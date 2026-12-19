@@ -51,6 +51,9 @@ def _sse(text: str) -> list[tuple[str | None, str, dict]]:
 async def test_page_and_config(http):
     page = await http.get("/")
     assert page.status_code == 200 and "Always-on Assistant" in page.text
+    for module in ("app", "home", "ui", "session", "reports", "operations"):
+        response = await http.get(f"/{module}.js")
+        assert response.status_code == 200 and "javascript" in response.headers["content-type"]
     config = await _json(http, "GET", "/api/config")
     assert (config["model_provider"], config["model"]) == ("anthropic", "claude-opus-5-5")
 

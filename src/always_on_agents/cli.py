@@ -18,7 +18,7 @@ from typing import Any
 
 from temporalio.client import Client, WorkflowFailureError, WorkflowUpdateFailedError
 from temporalio.exceptions import WorkflowAlreadyStartedError
-from temporalio.service import RPCError
+from temporalio.service import RPCError, RPCStatusCode
 
 from . import app, scheduling
 from .config import Settings, load_dotenv
@@ -173,7 +173,9 @@ async def cmd_memory(c: Client, s: Settings, st: AppStore, a: argparse.Namespace
             MemoryConsolidationWorkflow.status
         )
         print("consolidation workflow:", json.dumps(status))
-    except Exception:
+    except RPCError as err:
+        if err.status != RPCStatusCode.NOT_FOUND:
+            raise
         print("consolidation workflow: not running")
 
 
@@ -304,7 +306,10 @@ async def cmd_alerts(c: Client, s: Settings, st: AppStore, a: argparse.Namespace
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="agent", description="Always-on portfolio and briefing assistant on Temporal")
+    p = argparse.ArgumentParser(
+        prog="agent",
+        description="Run the Temporal examples and recovery drills. Use agent-web for the personal assistant.",
+    )
     sub = p.add_subparsers(dest="command", required=True)
 
     def cmd(name: str, fn: Any, help: str) -> argparse.ArgumentParser:
@@ -315,7 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = cmd(
         "portfolio",
         cmd_portfolio,
-        "The article example: hourly checks, saved findings, morning reports, independent urgent alerts.",
+        "Check holdings, save findings, schedule reports and deliver urgent alerts.",
     )
     sp.add_argument("action", choices=["check", "report", "schedule", "cancel", "status", "feed"])
     sp.add_argument("user")
@@ -335,7 +340,7 @@ def build_parser() -> argparse.ArgumentParser:
     when.add_argument("--at", help="wall-clock time, e.g. 2026-11-23T07:00:00+00:00")
     sp.add_argument("--due", help="label that names this briefing (becomes part of the Activity ID)")
 
-    sp = cmd("inbox", cmd_inbox, "Handle an inbox event that needs a turn now (same path, zero delay).")
+    sp = cmd("inbox", cmd_inbox, "Run an immediate briefing for an inbox event in the Briefings lab.")
     sp.add_argument("user")
     sp.add_argument("event_id")
 

@@ -103,14 +103,25 @@ def _validate(raw: str, allowed_sources: set[str]) -> list[MemoryNote]:
     """
     try:
         data = json.loads(raw)
-        notes = [MemoryNote(text=str(n["text"]).strip(), sources=[str(s) for s in n["sources"]]) for n in data["notes"]]
-    except (json.JSONDecodeError, KeyError, TypeError) as err:
+    except json.JSONDecodeError as err:
         raise ApplicationError(f"memory proposal is not valid JSON: {err}", type="InvalidProposal") from err
-    if len(notes) > MAX_NOTES:
-        raise ApplicationError(f"memory proposal has {len(notes)} notes (max {MAX_NOTES})", type="InvalidProposal")
-    for note in notes:
-        if not note.text or len(note.text) > MAX_NOTE_CHARS:
+    if not isinstance(data, dict) or not isinstance(data.get("notes"), list):
+        raise ApplicationError("memory proposal must contain a list of notes", type="InvalidProposal")
+    if len(data["notes"]) > MAX_NOTES:
+        raise ApplicationError(f"memory proposal exceeds {MAX_NOTES} notes", type="InvalidProposal")
+
+    notes = []
+    for item in data["notes"]:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            raise ApplicationError("memory note must contain text", type="InvalidProposal")
+        text, sources = item["text"].strip(), item.get("sources")
+        if not text or len(text) > MAX_NOTE_CHARS:
             raise ApplicationError("memory note is empty or too long", type="InvalidProposal")
-        if not note.sources or not set(note.sources) <= allowed_sources:
-            raise ApplicationError(f"memory note cites unknown sources: {note.sources}", type="InvalidProposal")
+        if (
+            not isinstance(sources, list)
+            or not sources
+            or not all(isinstance(s, str) and s in allowed_sources for s in sources)
+        ):
+            raise ApplicationError("memory note must cite known sources", type="InvalidProposal")
+        notes.append(MemoryNote(text=text, sources=sources))
     return notes
