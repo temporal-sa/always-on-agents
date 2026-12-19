@@ -370,6 +370,9 @@ class InteractionRecord:
     user_id: str
     interaction_id: str
     text: str
+    # Feedback can set the first batch's limits. Existing Sessions use the chat defaults.
+    batch_size: int | None = None
+    max_wait_seconds: int | None = None
 
 
 @dataclass

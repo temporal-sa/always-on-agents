@@ -24,6 +24,7 @@ import shutil
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -72,6 +73,23 @@ def settings(tmp_path) -> Settings:
 @pytest.fixture
 def store(settings: Settings) -> AppStore:
     return AppStore(settings.data_dir)
+
+
+def completed_turn(seq: int, **fields) -> dict:
+    """An archived assistant turn for tests that don't need to run a Workflow."""
+    return {
+        "seq": seq,
+        "id": str(seq),
+        "source": "user",
+        "sender": "Sam",
+        "text": "Draft a note",
+        "created_at": datetime.now(UTC).isoformat(),
+        "status": "done",
+        "reply": "OK",
+        "attention": "notify",
+        "card": None,
+        **fields,
+    }
 
 
 @contextlib.asynccontextmanager

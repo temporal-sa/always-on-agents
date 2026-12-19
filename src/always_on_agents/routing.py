@@ -1,4 +1,4 @@
-"""Choose a model inside an Activity. Temporal still owns the retry schedule."""
+"""Choose a model inside an Activity. Temporal carries outages across retries."""
 
 from __future__ import annotations
 
@@ -62,7 +62,16 @@ class ModelRouter:
         info = activity.info() if activity.in_activity() else None
         attempt = info.attempt if info else 1
         key = _failure_key(info, request, route)
-        target = await self._select_target(route, key, attempt)
+        # A whole turn may repeat because a later tool failed. Only switch the
+        # model step that reported an outage on the immediately preceding attempt.
+        target = route.primary
+        if (
+            info
+            and route.fallback
+            and attempt > 1
+            and tuple(info.heartbeat_details) == ("model_unavailable", key, attempt - 1)
+        ):
+            target = route.fallback
 
         details = {
             "purpose": request.purpose,
@@ -70,36 +79,28 @@ class ModelRouter:
             "model": target.model,
             "fallback": target != route.primary,
         }
-        await asyncio.to_thread(self.store.log_op, "model_call", request.log_key, attempt, json.dumps(details))
+        await asyncio.to_thread(self._record, "model_call", request.log_key, attempt, details)
         try:
             response = await self._invoke(target, request)
         except ApplicationError as err:
             if key and not err.non_retryable and err.type in TRANSIENT:
-                await asyncio.to_thread(self.store.log_op, "model_unavailable", key, attempt, f"{target} · {err.type}")
-            # Preserve the provider's retry-after and the Activity's attempt budget.
+                # Leave the outage as the final heartbeat before propagating
+                # the provider's retry delay. The next worker needs no shared log.
+                activity.heartbeat("model_unavailable", key, attempt)
             raise
 
         if response.stop_reason in {"end_turn", "tool_use"}:
             # Providers can resolve aliases or use their own fallback internally.
             details["model"] = response.model or target.model
-            await asyncio.to_thread(self._record_response, request.log_key, attempt, details)
+            await asyncio.to_thread(self._record, "model_response", request.log_key, attempt, details)
         return response
 
-    async def _select_target(self, route: ModelRoute, key: str | None, attempt: int) -> ModelTarget:
-        if route.fallback is None or key is None or attempt <= 1:
-            return route.primary
-
-        # A whole-turn Activity can repeat because a later tool failed.
-        # Switch only if this model step failed on the previous attempt.
-        unavailable = await asyncio.to_thread(self.store.model_unavailable, key, attempt - 1)
-        return route.fallback if unavailable else route.primary
-
-    def _record_response(self, log_key: str, attempt: int, details: dict) -> None:
-        """A missing receipt should never repeat a paid model call."""
+    def _record(self, operation: str, log_key: str, attempt: int, details: dict) -> None:
+        """The operation log is for display. A missing entry must never repeat a paid call."""
         try:
-            self.store.log_op("model_response", log_key, attempt, json.dumps(details))
+            self.store.log_op(operation, log_key, attempt, json.dumps(details))
         except sqlite3.Error:
-            logging.getLogger(__name__).warning("Could not record model response", exc_info=True)
+            logging.getLogger(__name__).warning("Could not record %s", operation, exc_info=True)
 
     async def _invoke(self, target: ModelTarget, request: ModelRequest) -> ModelResponse:
         try:

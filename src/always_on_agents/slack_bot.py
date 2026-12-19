@@ -8,13 +8,15 @@ import logging
 import os
 import re
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 
 from .config import Settings, load_dotenv
 
 log = logging.getLogger(__name__)
 HOME = "http://127.0.0.1:8000/#home"
+FORWARD_BATCH = 25
+DELIVERY_INTERVAL = 1.1
 
 
 @dataclass(frozen=True)
@@ -62,7 +64,12 @@ def notification(item: dict, home: str = HOME) -> str:
 
 
 class SlackBridge:
-    """The SDK receives events on its own thread. The async process forwards saved work."""
+    """Bridge Slack acknowledgements to Temporal Signals.
+
+    The existing slack.db inbox holds unforwarded Socket Mode envelopes during
+    an outage. Clear each body when Temporal accepts it, even without a worker.
+    The assistant Workflow owns pending turns and decisions.
+    """
 
     def __init__(self, settings: Settings, user_id: str, account: Account, dm: str):
         port = os.getenv("AGENT_WEB_PORT", "8000")
@@ -80,8 +87,11 @@ class SlackBridge:
         with closing(sqlite3.connect(self.settings.data_dir / "slack.db")) as db, db:
             yield db
 
-    def initialize(self, timeline: list[dict]) -> None:
+    def initialize(self, store) -> None:
+        from .assistant_upgrade import slack_cursor
+
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        last_completed = slack_cursor(store, self.user)
         with self.db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS inbox (
@@ -91,9 +101,8 @@ class SlackBridge:
                 CREATE TABLE IF NOT EXISTS deliveries (
                     scope TEXT, event_id TEXT, status TEXT, PRIMARY KEY(scope, event_id));
             """)
-            # Opting in starts with new work. Reconnecting resumes the previous cursor.
-            latest = timeline[-1]["seq"] if timeline else 0
-            db.execute("INSERT OR IGNORE INTO cursor VALUES (?,?)", (self.scope, latest))
+            # At first opt-in skip completed history only. A reconnect resumes its own cursor.
+            db.execute("INSERT OR IGNORE INTO cursor VALUES (?,?)", (self.scope, last_completed))
             for (event_id,) in db.execute(
                 "SELECT event_id FROM deliveries WHERE scope=? AND status='uncertain'", (self.scope,)
             ):
@@ -137,20 +146,22 @@ class SlackBridge:
     def pending(self) -> list:
         with self.db() as db:
             return db.execute(
-                "SELECT event_id,channel,sender,body FROM inbox WHERE scope=? AND body IS NOT NULL ORDER BY rowid LIMIT 25",
-                (self.scope,),
+                "SELECT event_id,channel,sender,body FROM inbox WHERE scope=? AND body IS NOT NULL ORDER BY rowid LIMIT ?",
+                (self.scope, FORWARD_BATCH),
             ).fetchall()
 
     def accepted(self, event_id: str) -> None:
         with self.db() as db:
             db.execute("UPDATE inbox SET body=NULL WHERE scope=? AND event_id=?", (self.scope, event_id))
 
-    async def forward(self, client, submit) -> None:
-        for event_id, channel, sender, text in await asyncio.to_thread(self.pending):
+    async def forward(self, client, signal_event) -> bool:
+        """Forward in receipt order. A full batch means more input may be waiting."""
+        batch = await asyncio.to_thread(self.pending)
+        for event_id, channel, sender, text in batch:
             direct = channel == self.dm and sender == self.account.owner
             # Recheck the allowlist in case the owner removed a channel during an outage.
             if direct or self.account.watches(channel, text):
-                await submit(
+                await signal_event(
                     client,
                     self.settings,
                     self.user,
@@ -159,11 +170,12 @@ class SlackBridge:
                     sender=sender if direct else f"{sender} in {channel}",
                     text=text,
                 )
-            # A duplicate submission also confirms the first one reached the assistant.
+            # A Signal is durable even when no assistant worker is running.
             await asyncio.to_thread(self.accepted, event_id)
+        return len(batch) == FORWARD_BATCH
 
     def catch_up(self, web, store) -> None:
-        from .inbox import events_after
+        from .transcript import events_after
 
         with self.db() as db:
             position = db.execute("SELECT seq FROM cursor WHERE scope=?", (self.scope,)).fetchone()[0]
@@ -216,8 +228,7 @@ async def run(user_id: str) -> None:
     from slack_sdk import WebClient
     from slack_sdk.socket_mode import SocketModeClient
 
-    from . import inbox
-    from .assistant import submit_event
+    from .assistant import signal_event
     from .store import AppStore
     from .worker import connect
 
@@ -230,19 +241,39 @@ async def run(user_id: str) -> None:
     client = await connect()
     bridge = SlackBridge(settings, user_id, account, dm)
     store = await asyncio.to_thread(AppStore, settings.data_dir)
-    initial = await asyncio.to_thread(inbox.view, store, user_id)
-    await asyncio.to_thread(bridge.initialize, initial["timeline"])
+    await asyncio.to_thread(bridge.initialize, store)
+
+    loop = asyncio.get_running_loop()
+    new_input = asyncio.Event()
+
+    def receive(socket, request):
+        # The SDK callback runs on another thread. Wake the relay after the receipt commits.
+        try:
+            bridge.receive(socket, request)
+        finally:
+            # Slack can lose the acknowledgement after the database commit.
+            loop.call_soon_threadsafe(new_input.set)
+
     with closing(SocketModeClient(app_token=os.environ["SLACK_APP_TOKEN"], web_client=web, concurrency=1)) as socket:
-        socket.socket_mode_request_listeners.append(bridge.receive)
+        socket.socket_mode_request_listeners.append(receive)
         await asyncio.to_thread(socket.connect)
         log.info("Connected for %s. Listening to the owner and %d selected channels.", user_id, len(account.channels))
+        backlog = True  # Recover any unconfirmed receipts on startup.
+        next_delivery = loop.time()
         while True:
-            try:
-                await bridge.forward(client, submit_event)
-            except Exception as exc:
-                log.warning("Slack input still queued (%s). Check the assistant worker.", type(exc).__name__)
-            await asyncio.to_thread(bridge.catch_up, web, store)
-            await asyncio.sleep(1.1)
+            if backlog or new_input.is_set():
+                new_input.clear()
+                try:
+                    backlog = await bridge.forward(client, signal_event)
+                except Exception as exc:
+                    backlog = True
+                    log.warning("Slack input still queued (%s). Check the Temporal connection.", type(exc).__name__)
+            # Forward input immediately but keep the same DM cadence during bursts.
+            if loop.time() >= next_delivery:
+                await asyncio.to_thread(bridge.catch_up, web, store)
+                next_delivery = loop.time() + DELIVERY_INTERVAL
+            with suppress(TimeoutError):
+                await asyncio.wait_for(new_input.wait(), timeout=next_delivery - loop.time())
 
 
 def main() -> None:

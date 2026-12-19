@@ -97,7 +97,7 @@ async def test_orphan_check_and_late_release_stay_bound_to_the_original_owner_ru
         first = client.get_workflow_handle_for(WorkspaceLeaseWorkflow.run, lease_workflow_id("reopened"))
         first_info = await eventually(lambda: _active(first))
         old_run = (await first.describe()).run_id
-        await app.write_workspace_file(client, store, "reopened", "notes.md", "old acknowledged edit")
+        await app.write_workspace_file(client, "reopened", "notes.md", "old acknowledged edit")
         try:
             await asyncio.wait_for(sampled.wait(), 5)
             await first.terminate("owner terminated while the pool checks its generation")
@@ -113,7 +113,7 @@ async def test_orphan_check_and_late_release_stay_bound_to_the_original_owner_ru
         fresh_info = await eventually(lambda: _active(fresh))
         assert fresh_info["vm_id"] == first_info["vm_id"]
         assert (store.vm_dir(fresh_info["vm_id"]) / "notes.md").read_text() == "old acknowledged edit"
-        await app.write_workspace_file(client, store, "reopened", "notes.md", "fresh acknowledged edit")
+        await app.write_workspace_file(client, "reopened", "notes.md", "fresh acknowledged edit")
         pool = client.get_workflow_handle_for(WorkspacePoolWorkflow.run, settings.pool_workflow_id)
         await pool.signal(
             WorkspacePoolWorkflow.release,

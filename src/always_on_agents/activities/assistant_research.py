@@ -15,9 +15,9 @@ from temporalio.service import RPCError, RPCStatusCode
 from ..agent.messages import ACTIVITY_RESULT_BYTES, check_stop_reason, final_text, require_payload_budget
 from ..config import Settings
 from ..domain import ModelRequest
-from ..inbox import context_for
 from ..llm import ModelClient
 from ..store import AppStore
+from ..transcript import context_for, lookup
 from .heartbeat import heartbeating
 
 SYNTHESIZE = """Answer the user's question using only the supplied sources. Cite the title or
@@ -42,7 +42,12 @@ class AssistantResearchActivities:
     @activity.defn
     def collect_evidence(self, request: dict) -> dict:
         """Capture the inputs once. An unrelated later event cannot change this task."""
-        context = context_for(self.store, request["user_id"], request["event_id"])
+        user = request["user_id"]
+        question = lookup(self.store, user, request["event_id"])
+        if question is None:
+            raise ApplicationError("The original question is unavailable.")
+        profile = {"enabled": request.get("enabled", False), "timezone": "UTC"}
+        context = context_for(self.store, user, question, profile)
         sources = [{"id": doc["id"], "title": doc["title"], "snippet": doc["body"]} for doc in context["documents"][:8]]
         earlier = [item for item in context["recent"] if item["source"] != "research"][-5:]
         messages = [*context["connected_apps"], *earlier, context["event"]]
@@ -128,10 +133,10 @@ class AssistantResearchActivities:
 
     @activity.defn
     async def return_research(self, request: dict, text: str) -> None:
-        from ..assistant import submit_event
+        from ..assistant import signal_event
 
         try:
-            await submit_event(
+            await signal_event(
                 self.client,
                 self.settings,
                 request["user_id"],
@@ -141,5 +146,5 @@ class AssistantResearchActivities:
                 text=f"{request['question'][:320]}\n\n{text}"[:4000],
             )
         except ValueError as err:
-            # Retrying a conflicting inbox ID cannot fix its contents.
+            # A retry cannot repair invalid input.
             raise ApplicationError(str(err), non_retryable=True) from err

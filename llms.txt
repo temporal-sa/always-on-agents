@@ -10,10 +10,12 @@ Each entry below names one durable-execution pattern, the Temporal API that impl
 ## Personal assistant
 
 - [Bring an existing agent](docs/use-a-pattern.md) explains the callback, isolated task queue, incoming events and effect boundaries.
-- [assistant.py](src/always_on_agents/assistant.py) saves each source event before Signal-With-Start. A duplicate repairs a missed wake.
-- [AssistantWorkflow](src/always_on_agents/workflows/assistant.py) serializes the owner's turns, wakes on a signal or timer and rolls over after 50 events.
-- [inbox.py](src/always_on_agents/inbox.py) owns local receipts, schedules, goals, exact draft approvals and standing permissions.
-- [AssistantResearchWorkflow](src/always_on_agents/workflows/assistant_research.py) records the evidence, synthesis and verification separately. It leases a workspace for the archive and returns through the inbox.
+- [Client entry points](src/always_on_agents/assistant.py) expose `signal_event` for webhooks and `submit_event` for callers that need a decision. Signal with Start accepts work while workers are offline. Update with Start returns `True` for new work or `False` for a duplicate. On timeout `submit_event` sends the same ID as a Signal and returns `None`.
+- [AssistantWorkflow](src/always_on_agents/workflows/assistant.py) processes one owner's queue in order. It waits for new work or the earliest deadline. Continue-As-New carries the conversation, including open reviews and pending inputs, across runs.
+- [AssistantState](src/always_on_agents/agent/assistant_state.py) tracks goals, standing permissions, the next brief and time-limited proposals. A review Update checks the exact proposal and current permissions before authorizing an effect.
+- [AssistantActivities](src/always_on_agents/activities/assistant.py) wraps an existing agent in one turn Activity. A separate Activity publishes the result so a failed write can retry independently.
+- [transcript.py](src/always_on_agents/transcript.py) archives finished turns and local delivery receipts. `await assistant_view(client, settings, user_id)` joins the Workflow Query to that archive for the browser. Slack reads completed messages in sequence using its own cursor.
+- [AssistantResearchWorkflow](src/always_on_agents/workflows/assistant_research.py) records evidence, synthesis and verification separately. It leases a workspace for the archive and returns the answer to the owner's Workflow by Signal.
 - [Slack setup](docs/slack.md) describes owner DMs and optional read-only channel monitoring.
 - [Reference examples](docs/reference.md) describe the separate Session lab, portfolio, briefing, memory and workspace examples.
 
@@ -32,7 +34,7 @@ Each entry below names one durable-execution pattern, the Temporal API that impl
 - [activities/agent.py: run_briefing_turn](src/always_on_agents/activities/agent.py): Coarse integration. One Activity wraps a whole agent turn, so a failure before commit can repeat model and tool calls. A committed delivery receipt lets a retry return the original outcome. Heartbeats run in the background.
 - [workflows/agent_loop.py: WorkflowAgentLoop](src/always_on_agents/workflows/agent_loop.py): Fine-grained integration. Workflow code runs the loop, and each model call and tool call is its own Activity, so replay reuses results that were already recorded.
 - [workflows/briefing.py: ResearchWorkflow](src/always_on_agents/workflows/briefing.py) runs a long tool. Briefings collect its result inline. Chat reserves a follow-up turn, runs research on the background queue, and consumes the job ID once on signal. [Walkthrough](docs/reference.md#what-wakes-a-conversation)
-- [routing.py](src/always_on_agents/routing.py) chooses a model per task and checks the previous attempt for a recorded outage. [Model routing](docs/reference.md#model-routing) explains the six routes and optional backups.
+- [routing.py](src/always_on_agents/routing.py) chooses a model per task. An Activity retry checks heartbeat details for an outage on the same call in the preceding attempt. [Model routing](docs/reference.md#model-routing) explains the six routes and optional backups.
 - [llm_ollama.py](src/always_on_agents/llm_ollama.py) uses local models for structured output, tool calls and conversation.
 - [llm.py](src/always_on_agents/llm.py) creates one client per configured target, including the Claude API and Amazon Bedrock (`AsyncAnthropicBedrockMantle`). Each uses `max_retries=0`, so Temporal owns retries. Errors become retryable or non-retryable `ApplicationError`, and a rate limit sets `next_retry_delay` from the `retry-after` header.
 - [llm_openai.py](src/always_on_agents/llm_openai.py): OpenAI models through the Responses API, with `store=False`. The adapter translates the Claude-format conversation kept in Workflow state to and from Responses API items, and carries encrypted reasoning items between calls.

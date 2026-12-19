@@ -66,7 +66,8 @@ uvx ruff@0.14.5 check src tests examples
 - **`domain.py` dataclasses are Temporal payloads, serialized to JSON by field name.**
   - Add new fields with defaults.
   - Don't rename or remove fields that running Workflows or Schedules carry.
-- **Continue-As-New carries Workflow state in the input:** `SessionState`, `PoolState`, `ConsolidationInput`.
+- **Temporal owns pending work.** Send owner events to the conversation Workflow. Keep goals, rules, timers and unresolved decisions there. The transcript stores completed turns and receipts. Model fallback reads the previous Activity heartbeat.
+- **Continue-As-New carries Workflow state in the input** through `Conversation`, `SessionState`, `PoolState` and `ConsolidationInput`.
   - New state that isn't added there is lost at the next Continue-As-New.
   - Call `continue_as_new` only after `workflow.all_handlers_finished`.
 - **`AppStore` is blocking SQLite.** Async Activities call it through `asyncio.to_thread`. A direct call blocks the event loop and stalls heartbeats.

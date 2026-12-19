@@ -202,21 +202,22 @@ class AgentActivities:
         )
         return "session had ended; delivered to the outbox"
 
-    # -- conversations feed memory ------------------------------------------
+    # -- conversations and CLI feedback feed memory --------------------------
 
     @activity.defn
     async def record_interaction(self, record: InteractionRecord) -> None:
-        """Keep what the user said as source material for memory consolidation."""
+        """Retry the same insertion if the worker stops before notifying consolidation."""
         from ..app import notify_consolidation  # local import: app imports the Workflows
 
         await asyncio.to_thread(self._store.record_interaction, record.user_id, record.text, record.interaction_id)
+        wait = record.max_wait_seconds
         await notify_consolidation(
             self._temporal,
             self._settings,
             record.user_id,
             record.interaction_id,
-            batch_size=CHAT_MEMORY_BATCH_SIZE,
-            max_wait=CHAT_MEMORY_MAX_WAIT,
+            batch_size=CHAT_MEMORY_BATCH_SIZE if record.batch_size is None else record.batch_size,
+            max_wait=CHAT_MEMORY_MAX_WAIT if wait is None else timedelta(seconds=wait),
         )
 
     def _deliver(

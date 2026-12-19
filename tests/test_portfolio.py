@@ -311,7 +311,7 @@ async def test_terminated_prepare_cannot_write_into_a_reassigned_vm(client, sett
             return info if info["stage"] == "active" else None
 
         assert (await eventually(active_successor))["vm_id"] == vm_id
-        await app.write_workspace_file(client, store, "successor", "new.txt", "successor data")
+        await app.write_workspace_file(client, "successor", "new.txt", "successor data")
     finally:
         resume.set()
     assert await asyncio.to_thread(fenced.wait, 5)

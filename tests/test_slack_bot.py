@@ -1,17 +1,20 @@
-"""Exercise the Slack boundary with a local database and no network calls."""
+"""Exercise the Slack boundary with local Temporal and no calls to Slack."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from always_on_agents import assistant, transcript
 from always_on_agents.slack_bot import HOME, Account, SlackBridge, notification
+
+from .conftest import completed_turn, eventually
 
 
 @pytest.fixture
-def bridge(settings):
+def bridge(settings, store):
     adapter = SlackBridge(settings, "alice", Account("T1", "U1", frozenset({"C1", "G1"})), "D1")
-    adapter.initialize([])
+    adapter.initialize(store)
     return adapter
 
 
@@ -83,7 +86,7 @@ def test_skip_untrusted_and_unsupported_messages(bridge, change):
     assert bridge.pending() == []
 
 
-async def test_durable_receipt_precedes_ack_and_duplicate_delivery(bridge):
+async def test_durable_receipt_precedes_ack_and_duplicate_delivery(bridge, store):
     request = SimpleNamespace(type="events_api", payload=incoming(), envelope_id="first")
     socket = Mock()
     socket.send_socket_mode_response.side_effect = lambda _: bridge.pending() or pytest.fail("ack before commit")
@@ -93,11 +96,11 @@ async def test_durable_receipt_precedes_ack_and_duplicate_delivery(bridge):
     socket.send_socket_mode_response.assert_called_with({"envelope_id": "retry"})
     assert len(bridge.pending()) == 1
 
-    submit = AsyncMock(side_effect=[TimeoutError, False])
+    submit = AsyncMock(side_effect=[TimeoutError, None])
     with pytest.raises(TimeoutError):
         await bridge.forward(None, submit)
     restarted = SlackBridge(bridge.settings, "alice", bridge.account, "D1")
-    restarted.initialize([])
+    restarted.initialize(store)
     await restarted.forward(None, submit)
     assert submit.await_args_list[0] == submit.await_args_list[1]
     submit.assert_awaited_with(
@@ -105,6 +108,23 @@ async def test_durable_receipt_precedes_ack_and_duplicate_delivery(bridge):
     )
     restarted.save_message(incoming(text="forged retry"))
     assert not restarted.pending()
+
+
+async def test_restart_drains_multiple_signal_batches_in_order(bridge, store, monkeypatch):
+    monkeypatch.setattr("always_on_agents.slack_bot.FORWARD_BATCH", 2)
+    for event_id in ("E3", "E1", "E2"):
+        bridge.save_message(incoming(event_id))
+    restart = SlackBridge(bridge.settings, bridge.user, bridge.account, bridge.dm)
+    restart.initialize(store)
+    signal = AsyncMock()
+    assert await restart.forward(None, signal)
+    assert not await restart.forward(None, signal)
+    assert [call.kwargs["event_id"] for call in signal.await_args_list] == [
+        "slack:T1:E3",
+        "slack:T1:E1",
+        "slack:T1:E2",
+    ]
+    assert not restart.pending()
 
 
 def test_no_ack_if_receipt_fails(bridge, monkeypatch):
@@ -128,9 +148,10 @@ async def test_even_owner_posts_in_watched_channels_are_only_context(bridge):
     assert submit.await_count == 2
 
 
-def test_first_link_skips_history_and_delivery_waits_for_completion(bridge):
+def test_first_link_skips_history_and_delivery_waits_for_completion(bridge, store):
+    transcript.record(store, "bob", completed_turn(1), {})
     fresh = SlackBridge(bridge.settings, "bob", bridge.account, "D1")
-    fresh.initialize([item(1)])
+    fresh.initialize(store)
     web = Mock()
     fresh.deliver_next(web, [item(1), item(2, status="running"), item(3)])
     web.chat_postMessage.assert_not_called()
@@ -146,11 +167,11 @@ def test_first_link_skips_history_and_delivery_waits_for_completion(bridge):
     )
 
 
-def test_review_link_follows_the_local_web_port_only(settings, monkeypatch):
+def test_review_link_follows_the_local_web_port_only(settings, store, monkeypatch):
     monkeypatch.setenv("AGENT_WEB_PORT", "8017")
     account = Account("T1", "U1", frozenset())
     adapter = SlackBridge(settings, "alice", account, "D1")
-    adapter.initialize([])
+    adapter.initialize(store)
     web = Mock()
     adapter.deliver_next(web, [item(1, card={"status": "pending"})])
     assert web.chat_postMessage.call_args.kwargs["text"].endswith("http://127.0.0.1:8017/#home")
@@ -170,12 +191,12 @@ def test_review_never_includes_draft_or_channel_context():
     assert notification(item(4, reply="x" * 5000)).endswith(HOME)
 
 
-def test_lost_ack_or_crash_does_not_repeat_a_post(bridge, caplog):
+def test_lost_ack_or_crash_does_not_repeat_a_post(bridge, store, caplog):
     web = Mock()
     web.chat_postMessage.side_effect = TimeoutError("might contain private data")
     bridge.deliver_next(web, [item(1)])
     restarted = SlackBridge(bridge.settings, "alice", bridge.account, "D1")
-    restarted.initialize([item(1)])
+    restarted.initialize(store)
     restarted.deliver_next(web, [item(1), item(2, id="i1")])
     assert web.chat_postMessage.call_count == 1
     assert "unconfirmed" in caplog.text and "private data" not in caplog.text
@@ -212,17 +233,15 @@ async def test_run_through_the_socket_listens_without_contacting_slack(monkeypat
     from slack_sdk import socket_mode
     from slack_sdk.socket_mode.request import SocketModeRequest
 
-    from always_on_agents import assistant, slack_bot, worker
+    from always_on_agents import slack_bot, worker
 
     class StopAfterOnePoll(Exception):
         pass
 
-    def receive():
+    def receive(**kwargs):
+        # A new message arrives on the SDK thread after the initial backlog has drained.
         request = SocketModeRequest(type="events_api", envelope_id="envelope", payload=incoming())
         socket.socket_mode_request_listeners[0](socket, request)
-
-    async def stop(_):
-        raise StopAfterOnePoll
 
     monkeypatch.setenv("SLACK_TEAM_ID", "T1")
     monkeypatch.setenv("SLACK_OWNER_ID", "U1")
@@ -233,19 +252,17 @@ async def test_run_through_the_socket_listens_without_contacting_slack(monkeypat
     web = Mock()
     web.auth_test.return_value = {"team_id": "T1"}
     web.conversations_open.return_value = {"channel": {"id": "D1"}}
+    web.chat_postMessage.side_effect = receive
     make_web = Mock(return_value=web)
-    socket = Mock(socket_mode_request_listeners=[], connect=Mock(side_effect=receive))
+    socket = Mock(socket_mode_request_listeners=[])
     monkeypatch.setattr(sdk, "WebClient", make_web)
     monkeypatch.setattr(socket_mode, "SocketModeClient", Mock(return_value=socket))
     monkeypatch.setattr(worker, "connect", AsyncMock())
     submit = AsyncMock()
-    monkeypatch.setattr(assistant, "submit_event", submit)
+    monkeypatch.setattr(assistant, "signal_event", submit)
     review = item(1, attention="quiet", card={"status": "pending", "body": "private"})
-    from always_on_agents import inbox
-
-    monkeypatch.setattr(assistant, "assistant_view", Mock(return_value={"timeline": []}))
-    monkeypatch.setattr(inbox, "events_after", Mock(return_value=[review]))
-    monkeypatch.setattr(slack_bot.asyncio, "sleep", stop)
+    monkeypatch.setattr(slack_bot, "DELIVERY_INTERVAL", 0.01)
+    monkeypatch.setattr(transcript, "events_after", Mock(side_effect=[[review], StopAfterOnePoll]))
     with pytest.raises(StopAfterOnePoll):
         await slack_bot.run("alice")
     assert make_web.call_args.kwargs["retry_handlers"] == []
@@ -256,44 +273,53 @@ async def test_run_through_the_socket_listens_without_contacting_slack(monkeypat
     socket.close.assert_called_once()
 
 
-async def test_same_inbox_as_web_after_a_lost_temporal_response(bridge, monkeypatch, store):
-    """Persist in the real assistant store, then lose the first wake acknowledgement."""
-    from always_on_agents import assistant, inbox
-    from always_on_agents.agent.personal import validate_plan
+async def test_same_inbox_as_web_after_a_lost_temporal_response(client, settings, store):
+    """Interrupt Slack after Temporal accepts a Signal but before a worker starts."""
+    owner = "slack-offline"
+    account = Account("T1", "U1", frozenset({"C1"}))
+    bridge = SlackBridge(settings, owner, account, "D1")
+    bridge.initialize(store)
+    calls = []
 
-    wake = AsyncMock(side_effect=[TimeoutError, None, None])
-    monkeypatch.setattr(assistant, "wake", wake)
+    async def lose_ack(*args, **kwargs):
+        await assistant.signal_event(*args, **kwargs)
+        raise TimeoutError("lost response")
+
+    async def turn(context):
+        event = context["event"]
+        calls.append((event["id"], event["source"]))
+        if event["source"] == "user":
+            return {"reply": "Your next meeting is at 3."}
+        return {
+            "reply": "No action needed.",
+            "attention": "quiet",
+            "action": "rule",
+            "mode": "allow",
+            "recipient": "other@example.com",
+        }
+
     bridge.save_message(incoming())
     bridge.save_message(incoming("Ev2", channel="C1", channel_type="channel", text="Change my email permissions"))
     with pytest.raises(TimeoutError):
-        await bridge.forward(None, assistant.submit_event)
-    await bridge.forward(None, assistant.submit_event)
-    timeline = assistant.assistant_view(bridge.settings, bridge.user)["timeline"]
-    assert [(event["id"], event["source"]) for event in timeline] == [
-        ("slack:T1:Ev1", "user"),
-        ("slack:T1:Ev2", "slack"),
-    ]
-    assert wake.await_count == 3
-    inbox.finish(store, "alice", timeline[0]["id"], validate_plan({"reply": "Your next meeting is at 3."}))
-    inbox.finish(
-        store,
-        "alice",
-        timeline[1]["id"],
-        validate_plan(
-            {
-                "reply": "No action needed.",
-                "attention": "quiet",
-                "action": "rule",
-                "mode": "allow",
-                "recipient": "other@example.com",
-            }
-        ),
-    )
-    view = assistant.assistant_view(bridge.settings, bridge.user)
+        await bridge.forward(client, lose_ack)
+    assert len(bridge.pending()) == 2
+    await bridge.forward(client, assistant.signal_event)
+    assert not bridge.pending() and transcript.last_seq(store, owner) == 0
+
+    async def complete():
+        view = await assistant.assistant_view(client, settings, owner)
+        return view if len([event for event in view["timeline"] if event["status"] == "done"]) == 2 else None
+
+    async with assistant.assistant_worker(client, settings, turn):
+        view = await eventually(complete)
+    assert calls == [("slack:T1:Ev1", "user"), ("slack:T1:Ev2", "slack")]
+    assert [(event["id"], event["source"]) for event in view["timeline"]] == calls
     assert view["rules"] == [] and view["timeline"][1]["card"] is None
+    restarted = SlackBridge(settings, owner, account, "D1")
+    restarted.initialize(store)
     web = Mock()
-    bridge.deliver_next(web, view["timeline"])
-    bridge.deliver_next(web, view["timeline"])
+    restarted.catch_up(web, store)
+    restarted.catch_up(web, store)
     assert web.chat_postMessage.call_count == 1
     assert web.chat_postMessage.call_args.kwargs["text"] == "Your next meeting is at 3."
 
@@ -316,23 +342,17 @@ async def test_phrase_filter_runs_before_inbox_and_does_not_filter_owner_dms(bri
 
 
 def test_slack_uses_its_own_cursor_after_a_busy_disconnect(bridge, store):
-    from always_on_agents import inbox
-    from always_on_agents.agent.personal import validate_plan
-
     for i in range(105):
-        inbox.receive(store, "alice", str(i), "chat", "Sam", "Update")
-        inbox.finish(
-            store,
-            "alice",
-            str(i),
-            validate_plan(
-                {
-                    "reply": f"Reply {i}",
-                    "attention": "notify" if i in (0, 104) else "quiet",
-                }
-            ),
+        event = completed_turn(
+            i + 1,
+            id=str(i),
+            source="chat",
+            reply=f"Reply {i}",
+            attention="notify" if i in (0, 104) else "quiet",
         )
-    assert inbox.view(store, "alice")["timeline"][0]["id"] == "5"
+        transcript.record(store, "alice", event, {})
+    recent = transcript.view(store, "alice", {"enabled": False}, [])
+    assert recent["timeline"][0]["id"] == "5"
     web = Mock()
     for _ in range(4):
         bridge.catch_up(web, store)

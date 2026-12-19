@@ -520,7 +520,7 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
         if not SAFE_FILE.fullmatch(body.name):
             raise HTTPException(400, "file name must be a plain name like notes.md")
         try:
-            await agent_app.write_workspace_file(tc(), store, workspace_id, body.name, body.text)
+            await agent_app.write_workspace_file(tc(), workspace_id, body.name, body.text)
         except RuntimeError as err:
             raise HTTPException(409, str(err)) from err
         return {"written": body.name}
