@@ -9,12 +9,13 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timedelta
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
 from always_on_agents import app as agent_app
-from always_on_agents import scheduling
+from always_on_agents import assistant, scheduling
 from always_on_agents.agent.portfolio import calculate, example_snapshot
 from always_on_agents.domain import ConsolidationInput, PoolConfig
 from always_on_agents.web.server import create_app
@@ -56,6 +57,48 @@ async def test_page_and_config(http):
         assert response.status_code == 200 and "javascript" in response.headers["content-type"]
     config = await _json(http, "GET", "/api/config")
     assert (config["model_provider"], config["model"]) == ("anthropic", "claude-opus-5-5")
+
+
+async def test_personal_api_distinguishes_signal_receipt_from_worker_confirmation(settings, monkeypatch):
+    client = Mock()
+    app = create_app(client=client, settings=settings)
+    submit = AsyncMock(side_effect=[None, False])
+    monkeypatch.setattr(assistant, "submit_event", submit)
+    monkeypatch.setattr(assistant, "assistant_view", AsyncMock(side_effect=TimeoutError))
+    advice = "Could not confirm the decision. Refresh the conversation before retrying."
+    monkeypatch.setattr(assistant, "review", AsyncMock(side_effect=TimeoutError(advice)))
+
+    root = "/api/assistant/owner"
+    event = {"event_id": "receipt", "source": "mail", "sender": "Sam", "text": "Updated quote"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        queued = await http.post(root + "/events", json=event)
+        assert queued.status_code == 202 and queued.json() == {"inserted": None}
+        duplicate = await http.post(root + "/events", json=event)
+        assert duplicate.status_code == 200 and duplicate.json() == {"inserted": False}
+        submit.assert_awaited_with(client, settings, "owner", **event)
+
+        # A timeout cannot confirm a decision or justify inventing an empty conversation.
+        decision = {"event_id": "draft", "digest": "reviewed", "approve": True}
+        view = await http.get(root)
+        assert view.status_code == 503 and "worker" in view.json()["detail"]
+        review = await http.post(root + "/review", json=decision)
+        assert review.status_code == 503 and review.json()["detail"] == advice
+
+
+async def test_stop_targets_only_the_displayed_chat_turn(settings, monkeypatch):
+    client = Mock()
+    interrupt = AsyncMock(side_effect=[True, False, TimeoutError])
+    monkeypatch.setattr(assistant, "interrupt", interrupt)
+    app = create_app(client=client, settings=settings)
+    path = "/api/assistant/owner/interrupt"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        assert (await http.post(path, json={"event_id": ""})).status_code == 422
+        interrupt.assert_not_awaited()
+        for stopping in (True, False):
+            response = await http.post(path, json={"event_id": "original"})
+            assert response.status_code == 200 and response.json() == {"stopping": stopping}
+            interrupt.assert_awaited_with(client, settings, "owner", "original")
+        assert (await http.post(path, json={"event_id": "original"})).status_code == 503
 
 
 async def test_briefings_view(http, client, settings, store):
@@ -285,8 +328,8 @@ async def test_session_approval_and_stream_resume(http, store):
     assert len(shares) == 1
 
 
-async def test_memory_view(http, client, store, settings):
-    await agent_app.record_interaction(client, store, settings, "web-dave", "Lead with decisions.", batch_size=1)
+async def test_memory_view(http, client, settings):
+    await agent_app.record_interaction(client, settings, "web-dave", "Lead with decisions.", batch_size=1)
 
     async def published():
         memory = await _json(http, "GET", "/api/users/web-dave/memory")

@@ -85,10 +85,15 @@ or portfolio check. This command starts a one-message batch for a user with no
 consolidation running.
 
 ```bash
-uv run agent feedback alice "Only alert me on moves of 10% or more." --batch-size 1
+uv run agent feedback alice "Only alert me on moves of 10% or more." --batch-size 1 --id alice-alert-threshold
+uv run agent job feedback-alice/alice-alert-threshold --wait
+uv run agent memory alice
 ```
 
-Portfolio checks read the published notes. Morning reports assemble saved
+Temporal accepts feedback as a Standalone Activity. Reuse the ID and inputs
+when retrying the submission. The job finishes once the worker saves the
+interaction and signals the consolidation Workflow. Check memory again if
+publication is still running. Portfolio checks read the published notes. Morning reports assemble saved
 findings without another model call.
 
 ### Inspect a conversation in Temporal
@@ -102,6 +107,48 @@ temporal workflow show --address "$TEMPORAL_ADDRESS" --workflow-id assistant-ali
 ```
 
 Look for a timer after setting a goal, or a child Workflow start after asking for background research. History can contain message text and model inputs. Review it before sharing.
+
+The owner Workflow accepts Signals while its worker is offline. An interactive
+submission normally gets an Update response. If that response times out, the
+web app sends a Signal with the same event ID and returns HTTP 202 once Temporal
+accepts it. A Query or a decision such as approval needs a worker. After a 503,
+refresh to check whether the decision took effect before trying again.
+
+### Upgrade an existing assistant
+
+New checkouts skip this step. For an assistant started on the earlier SQLite
+inbox version, keep the original Temporal namespace, task queues and
+`AGENT_DATA_DIR` together.
+
+1. Stop submitting events. Let old turns, deliveries and research helpers finish.
+   Stop the old clients and workers. Back up the application data and, if using
+   the launcher, the stopped local Temporal server's database.
+2. Start the new worker and web app. Open each existing conversation. Its first
+   wake-up runs [a one-time import](../src/always_on_agents/assistant_upgrade.py).
+   Refresh if the browser says the upgrade is still in progress. A scheduled
+   wake-up can also trigger the import.
+3. Check goals, permissions, pending reviews and completed messages. The Workflow
+   keeps its ID. The importer leaves the old tables intact and copies completed
+   rows without sending anything. New decisions live in the Workflow. Running an
+   old worker against the upgraded histories is unsafe.
+
+The importer refuses to truncate an oversized backlog. If the old installation
+has more than 1.5 MiB of open work, drain it there before cutover. For a fleet
+rollout, test representative histories and isolate worker versions during the
+transition. The [upgrade tests](../tests/test_assistant_upgrade.py) exercise
+waiting conversations from the previous example.
+
+Restart workers freely. Keep the Temporal history for each owner. A terminated
+conversation cannot be restarted under the same ID while Temporal retains the
+closed execution. If the namespace was cleared or retention has elapsed, restore
+the paired backups or choose a fresh owner ID. A transcript alone cannot recover
+pending work or permissions.
+
+If you call the Python helpers directly, remove the store argument from
+`app.write_workspace_file` and `app.record_interaction`. Feedback now returns
+an Activity handle. Await `handle.result()` for confirmation of the write and
+notification. The [adapter guide](use-a-pattern.md#submit-an-owner-message)
+shows the new asynchronous conversation entry points.
 
 ### Web frontend
 
@@ -240,8 +287,9 @@ that step**, including source documents and recent messages. Check both destinat
 before enabling a backup. A chat message cannot change the routing table.
 
 **What happens on a retry.** Suppose the draft succeeds and the verification
-provider times out. The worker records the outage for that verification step
-and lets Temporal schedule the retry. On the next attempt the worker uses the
+provider times out. The router sends a final Activity heartbeat identifying
+the failed step, route and attempt. Temporal schedules the retry. On the next
+attempt the worker uses the
 backup and reuses the recorded draft. If the backup also has a temporary outage,
 later attempts stay on the backup until the Activity runs out of retries. A new
 request starts with its primary. The router has a four-minute deadline per model
@@ -259,8 +307,10 @@ entry in **Activity** to see successful responses recorded by the worker, includ
 the attempt number. Older entries may have no model information. The operation log
 records `model_call` for attempts and `model_response` for answers. Route metadata
 contains model identifiers and purpose. Keep secrets in provider credentials and
-sensitive input out of step IDs. Across machines, replace the local SQLite store
-with a shared durable store for receipts and outage records.
+sensitive input out of step IDs. The router reads the previous heartbeat from
+Temporal. Losing a local operation log cannot change its choice. If an adapter
+overwrites the failure heartbeat with a progress update, the retry uses the
+primary. Across machines, use shared storage for transcripts and receipts.
 
 Run this test to interrupt verification and replay both Workflows. It uses a local
 Temporal server and simulated provider responses.
@@ -288,6 +338,8 @@ For a concrete starting point in an existing codebase, see
 
 | Article section | Pattern | Code |
 |---|---|---|
+| Accept work while the worker is offline | Signals carry events directly to the owner Workflow. Updates return decisions. Queries let the browser reconnect. | [Client](../src/always_on_agents/assistant.py), [conversation](../src/always_on_agents/workflows/assistant.py) |
+| Keep approvals with the conversation | Apply current rules to the exact proposal. Carry pending reviews across Continue-As-New. Publish the decision and any local delivery in one transaction. | [Decision logic](../src/always_on_agents/agent/assistant_state.py), [transcript](../src/always_on_agents/transcript.py) |
 | Schedule work and delivery independently | Separate Schedules trigger hourly checks and a daily report in the user's time zone. Both skip overlapping runs, with separate catch-up windows. | `set_portfolio_schedules` in [`scheduling.py`](../src/always_on_agents/scheduling.py) |
 | Deliver results when they matter | Save findings first. Urgent alerts start independent delivery Workflows. Routine findings wait for a report. Reports use a fixed batch and label alerts that were already delivered. A late alert is suppressed if a report covered it. | [`workflows/portfolio.py`](../src/always_on_agents/workflows/portfolio.py), [`activities/portfolio.py`](../src/always_on_agents/activities/portfolio.py), `AppStore.deliver_portfolio` |
 | Submit work the same way, now or later | A Standalone Activity with a start delay. Now and later share one path, with no timer table or due-work poller. | [`scheduling.py`](../src/always_on_agents/scheduling.py) `schedule_briefing`, [`activities/agent.py`](../src/always_on_agents/activities/agent.py) `run_briefing_turn` |
@@ -397,10 +449,12 @@ the default queue names and the same data directory.
 ```
 src/always_on_agents/
   assistant.py         entry point for a personal assistant event
-  inbox.py             inbox, goals, permissions, review decisions and delivery receipts
+  transcript.py        completed turns, local deliveries and browser history
+  assistant_upgrade.py one-time import for existing conversations
+  agent/assistant_state.py  goals, deadlines, approvals and application policy
   agent/personal.py    existing agent function and validation of its proposed actions
   workflows/assistant.py  personal assistant wake-ups, turns and delegation
-  activities/assistant.py  read the inbox, call the agent, save its proposal
+  activities/assistant.py  call the agent, resolve local time and publish outcomes
   workflows/assistant_research.py  run expensive steps and borrow a workspace
   activities/assistant_research.py  collect, draft, verify, archive and return results
   slack_bot.py         optional Slack owner DM and channel adapter
@@ -724,7 +778,7 @@ Temporal can run an Activity more than once. The sample uses the following keys 
 
 | Effect | Key |
 |---|---|
-| Personal assistant message | The local owner and event ID identify the stored receipt. A duplicate wakes the same assistant, while conflicting content is rejected. |
+| Personal assistant message | The owner and event ID identify one turn. An Update can report duplicate or conflicting input. A Signal acknowledges intake only. The Workflow checks queued and recent IDs, and the agent Activity skips events already in the completed transcript. |
 | Personal assistant email | The local provider commits the outcome and a message ID derived from the owner and triggering event in one transaction. |
 | Report write | turn ID (the Workflow ID or Standalone Activity ID) |
 | Briefing delivery | `{turn_id}:delivery`. A whole-turn receipt commits atomically with the local message and freezes the delivered report. |
@@ -734,7 +788,7 @@ Temporal can run an Activity more than once. The sample uses the following keys 
 | Portfolio delivery | independent child Workflow with `ABANDON` parent-close policy. The local provider commits message ID and coverage in one transaction |
 | Sharing a report | the approval ID. A retry can confirm a previously recorded share after the deadline. A new share requires an unexpired approval. |
 | Chat send and source interaction | The client reuses its message ID on retry. Exact retries share an Update ID. The session rejects changed text or delivery mode for a retained message ID. The source record is keyed by session and message ID. |
-| Personal research | `assistant-research-{task_id}` identifies the helper. The inbox deduplicates its return under `research:{task_id}`. |
+| Personal research | `assistant-research-{task_id}` identifies the helper. Its return Signal uses `research:{task_id}` across retries and owner Workflow runs. |
 | Session lab research job | `research-{turn_id}-{tool_use_id}`. A replayed tool submission returns that job, including once it has ended. |
 | Session wake-up | Each timer ID names a delayed Activity. Cancellation checks the job's outcome before confirming. A late or repeated signal cannot recreate a removed timer. |
 | VM creation | a request id generated by the pool. The provider deduplicates on it |

@@ -22,7 +22,7 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from . import app, scheduling
 from .config import Settings, load_dotenv
-from .domain import PoolConfig, TurnOutcome
+from .domain import PoolConfig
 from .store import AppStore
 from .worker import connect
 from .workflows.memory import MemoryConsolidationWorkflow, consolidation_workflow_id
@@ -49,7 +49,7 @@ def show(value: Any) -> None:
 # -- commands -------------------------------------------------------------------
 
 
-async def cmd_schedule(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_schedule(c: Client, s: Settings, a: argparse.Namespace) -> None:
     if a.at:
         try:
             due_at = datetime.fromisoformat(a.at)
@@ -71,33 +71,37 @@ async def cmd_schedule(c: Client, s: Settings, st: AppStore, a: argparse.Namespa
     print(f"watch it:  uv run agent job {shlex.quote(activity_id)}")
 
 
-async def cmd_inbox(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_inbox(c: Client, s: Settings, a: argparse.Namespace) -> None:
     ok = await scheduling.handle_inbox_event(c, a.user, a.event_id, task_queue=s.scheduled_queue)
     print(("submitted " if ok else "already submitted: ") + f"briefing-{a.user}-event-{a.event_id}")
 
 
-async def cmd_job(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
-    handle = c.get_activity_handle(a.activity_id, result_type=TurnOutcome)
+async def cmd_job(c: Client, s: Settings, a: argparse.Namespace) -> None:
+    handle = c.get_activity_handle(a.activity_id)
     d = await handle.describe()
     print(f"{d.activity_id}: {d.status.name} ({d.run_state.name if d.run_state else '-'}), attempt {d.attempt}")
     print(f"  scheduled {d.schedule_time}, start delay {d.start_delay}, task queue {d.task_queue}")
     if a.wait:
-        show(await handle.result())
+        result = await handle.result()
+        if d.activity_type == "record_interaction":
+            print("Feedback saved and the memory workflow notified.")
+        else:
+            show(result)
 
 
-async def cmd_turn(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_turn(c: Client, s: Settings, a: argparse.Namespace) -> None:
     turn_id = a.id or f"turn-{a.user}-{uuid.uuid4().hex[:6]}"
     handle = await app.start_turn(c, s, a.user, turn_id, deliver=not a.no_deliver)
     print(f"started {turn_id}; waiting for the result (Ctrl-C does not stop the turn)")
     show(await handle.result())
 
 
-async def cmd_portfolio(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_portfolio(c: Client, s: Settings, a: argparse.Namespace) -> None:
     if a.action == "feed":
         from .agent.portfolio import example_snapshot
 
         snapshot = json.loads(Path(a.file).read_text()) if a.file else example_snapshot(a.scenario)
-        st.set_portfolio_source(a.user, snapshot)
+        AppStore(s.data_dir).set_portfolio_source(a.user, snapshot)
         show(snapshot)
     elif a.action == "check":
         check_id = a.id or f"portfolio-check-{a.user}-{uuid.uuid4().hex[:12]}"
@@ -123,16 +127,17 @@ async def cmd_portfolio(c: Client, s: Settings, st: AppStore, a: argparse.Namesp
         await scheduling.cancel_portfolio_schedules(c, a.user)
         show({"cancelled": True, "existing_work_continues": True})
     else:
+        store = AppStore(s.data_dir)
         show(
             {
-                "source": st.portfolio_source(a.user),
-                "checks": st.portfolio_checks(a.user),
+                "source": store.portfolio_source(a.user),
+                "checks": store.portfolio_checks(a.user),
                 "schedules": await scheduling.describe_portfolio_schedules(c, a.user),
             }
         )
 
 
-async def cmd_weekly(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_weekly(c: Client, s: Settings, a: argparse.Namespace) -> None:
     if a.cancel:
         removed = await scheduling.cancel_weekly_briefing_schedule(c, a.user)
         print("weekly briefing cancelled" if removed else "no weekly briefing to cancel")
@@ -146,26 +151,27 @@ async def cmd_weekly(c: Client, s: Settings, st: AppStore, a: argparse.Namespace
         print("triggered one run now")
 
 
-async def cmd_feedback(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
-    interaction_id = await app.record_interaction(
-        c, st, s, a.user, a.text, batch_size=a.batch_size, max_wait=a.max_wait
+async def cmd_feedback(c: Client, s: Settings, a: argparse.Namespace) -> None:
+    handle = await app.record_interaction(
+        c, s, a.user, a.text, interaction_id=a.id, batch_size=a.batch_size, max_wait=a.max_wait
     )
-    print(f"recorded {interaction_id}; notified {consolidation_workflow_id(a.user)}")
+    print(f"Submitted {handle.id}. Check progress with uv run agent job {shlex.quote(handle.id)}")
 
 
-async def cmd_consolidate(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_consolidate(c: Client, s: Settings, a: argparse.Namespace) -> None:
     if not await app.consolidate_now(c, s, a.user):
         raise ValueError("a consolidation run is already in progress for this user")
     print("started a consolidation run")
 
 
-async def cmd_nightly(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_nightly(c: Client, s: Settings, a: argparse.Namespace) -> None:
     print(await scheduling.ensure_nightly_memory_schedule(c, a.user, task_queue=s.background_queue, cron=a.cron))
 
 
-async def cmd_memory(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
-    revision, notes = st.current_memory(a.user)
-    print(f"memory revision {revision}; {st.unprocessed_count(a.user)} unprocessed interactions")
+async def cmd_memory(c: Client, s: Settings, a: argparse.Namespace) -> None:
+    store = AppStore(s.data_dir)
+    revision, notes = store.current_memory(a.user)
+    print(f"memory revision {revision}; {store.unprocessed_count(a.user)} unprocessed interactions")
     for note in notes:
         print(f"  - {note.text}  (sources: {', '.join(note.sources)})")
     try:
@@ -179,12 +185,12 @@ async def cmd_memory(c: Client, s: Settings, st: AppStore, a: argparse.Namespace
         print("consolidation workflow: not running")
 
 
-async def cmd_retry_publication(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_retry_publication(c: Client, s: Settings, a: argparse.Namespace) -> None:
     await app.retry_memory_publication(c, a.user)
     print("signaled retry_publication")
 
 
-async def cmd_pool(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_pool(c: Client, s: Settings, a: argparse.Namespace) -> None:
     if a.action == "start":
         config = PoolConfig(
             target_ready=a.target, max_vms=a.max_vms, max_creates_per_window=a.rate, tick_seconds=a.tick
@@ -194,7 +200,7 @@ async def cmd_pool(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) 
     show(await c.get_workflow_handle(s.pool_workflow_id).query(WorkspacePoolWorkflow.status))
 
 
-async def cmd_workspace(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_workspace(c: Client, s: Settings, a: argparse.Namespace) -> None:
     handle = c.get_workflow_handle(lease_workflow_id(a.workspace))
     if a.action == "open":
         if await app.open_workspace(c, s, a.workspace, idle_timeout=a.idle):
@@ -202,7 +208,7 @@ async def cmd_workspace(c: Client, s: Settings, st: AppStore, a: argparse.Namesp
         else:
             print(f"lease {lease_workflow_id(a.workspace)} is already open and kept its original idle timeout")
     elif a.action == "write":
-        path = await app.write_workspace_file(c, st, a.workspace, a.name, a.text)
+        path = await app.write_workspace_file(c, a.workspace, a.name, a.text)
         print(f"wrote {path}")
     elif a.action == "finish":
         await handle.signal(WorkspaceLeaseWorkflow.finish)
@@ -210,17 +216,18 @@ async def cmd_workspace(c: Client, s: Settings, st: AppStore, a: argparse.Namesp
     show(await handle.query(WorkspaceLeaseWorkflow.info))
 
 
-async def cmd_vm(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_vm(c: Client, s: Settings, a: argparse.Namespace) -> None:
+    store = AppStore(s.data_dir)
     if a.action == "leak":
-        vm_id, _ = st.provision_vm(f"leaked-{uuid.uuid4().hex[:6]}")
+        vm_id, _ = store.provision_vm(f"leaked-{uuid.uuid4().hex[:6]}")
         print(f"created {vm_id} outside the pool; the controller should destroy it on its next tick")
     elif a.action == "break":
-        st.mark_vm_unhealthy(a.vm_id)
+        store.mark_vm_unhealthy(a.vm_id)
         print(f"{a.vm_id} will fail its next health check")
-    print("running VMs:", ", ".join(st.running_vms()) or "none")
+    print("running VMs:", ", ".join(store.running_vms()) or "none")
 
 
-async def cmd_session(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_session(c: Client, s: Settings, a: argparse.Namespace) -> None:
     if a.action == "start":
         try:
             await app.start_session(c, s, a.session, a.user, approval_timeout=a.approval_timeout)
@@ -274,31 +281,36 @@ async def _approve(c: Client, session_id: str, approval_id: str | None, approve:
     print("result:", await app.decide_approval(c, session_id, p.approval_id, p.digest, approve))
 
 
-async def cmd_fault(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
+async def cmd_fault(c: Client, s: Settings, a: argparse.Namespace) -> None:
+    store = AppStore(s.data_dir)
     if a.clear:
-        st.clear_faults()
+        store.clear_faults()
     elif a.point:
-        st.set_fault(a.point, a.count, a.mode)
-    show(st.faults())
+        store.set_fault(a.point, a.count, a.mode)
+    show(store.faults())
 
 
-async def cmd_ops(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
-    for op in st.ops(a.op, a.key):
+async def cmd_ops(c: Client, s: Settings, a: argparse.Namespace) -> None:
+    store = AppStore(s.data_dir)
+    for op in store.ops(a.op, a.key):
         print(f"{op['at']}  {op['op']:<24} attempt {op['attempt']}  {op['key']}  {op['detail']}")
 
 
-async def cmd_outbox(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
-    for m in st.outbox(a.user):
+async def cmd_outbox(c: Client, s: Settings, a: argparse.Namespace) -> None:
+    store = AppStore(s.data_dir)
+    for m in store.outbox(a.user):
         print(f"--- {m['message_id']} -> {m['user_id']} via {m['channel']} at {m['created_at']}\n{m['body']}\n")
 
 
-async def cmd_report(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
-    report = st.get_report(a.report_id) if a.report_id else st.latest_report(a.user)
+async def cmd_report(c: Client, s: Settings, a: argparse.Namespace) -> None:
+    store = AppStore(s.data_dir)
+    report = store.get_report(a.report_id) if a.report_id else store.latest_report(a.user)
     print(report["body"] if report else "no report")
 
 
-async def cmd_alerts(c: Client, s: Settings, st: AppStore, a: argparse.Namespace) -> None:
-    for alert in st.alerts():
+async def cmd_alerts(c: Client, s: Settings, a: argparse.Namespace) -> None:
+    store = AppStore(s.data_dir)
+    for alert in store.alerts():
         print(f"{alert['created_at']}  {alert['kind']}  {alert['subject']}\n  {alert['detail']}")
 
 
@@ -361,9 +373,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--trigger", action="store_true", help="also run once now")
     sp.add_argument("--cancel", action="store_true", help="remove the weekly briefing instead")
 
-    sp = cmd("feedback", cmd_feedback, "Record an interaction and notify the user's memory consolidation Workflow.")
+    sp = cmd("feedback", cmd_feedback, "Submit feedback for memory consolidation, even while workers are offline.")
     sp.add_argument("user")
     sp.add_argument("text")
+    sp.add_argument("--id", help="stable feedback ID for this user, reused on a client retry")
     sp.add_argument("--batch-size", type=int, default=5)
     sp.add_argument("--max-wait", type=duration, default=timedelta(hours=1))
 
@@ -445,9 +458,8 @@ def main() -> None:
 
     async def run() -> None:
         settings = Settings.from_env()
-        store = AppStore(settings.data_dir)
         client = await connect()
-        await args.fn(client, settings, store, args)
+        await args.fn(client, settings, args)
 
     try:
         asyncio.run(run())

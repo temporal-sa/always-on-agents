@@ -12,7 +12,7 @@ From the repository root, use Python 3.12 or later and [uv](https://docs.astral.
 uv run --locked pytest -q -s tests/test_personal_assistant.py::test_while_away
 ```
 
-The [test](tests/test_personal_assistant.py) starts an isolated Temporal server and stops the workers. Three incoming events produce two new inbox entries because the calendar change arrived twice. A replacement worker surfaces the change and keeps a routine update quiet. Two approvals of the same draft produce **one local message**. The test finishes by replaying the Workflow history.
+The [test](tests/test_personal_assistant.py) starts an isolated Temporal server, sets a goal and stops the workers. While they are offline, Temporal records three Signals. Two describe the same calendar change. A replacement worker surfaces that change once and keeps a routine update quiet. Approve the same draft twice and you get **one local message**. The test finishes by replaying the Workflow history.
 
 The test supplies the model responses. If the SDK cannot download the dev server, install the [Temporal CLI](https://docs.temporal.io/cli) and retry.
 
@@ -46,17 +46,19 @@ The launcher always uses a local Temporal server and the `default` namespace. To
 
 *Sample walkthrough with synthetic events and a test model. Live responses vary. [See the initial screen](docs/images/assistant.png).*
 
-Use **Morning briefing** to change the time or disconnect the samples. Use **Goals** to pause follow-ups. To try your own scenario, send a custom event.
+Use **Morning briefing** to change the time or disconnect the samples. Use **Goals** to pause follow-ups. While the assistant is answering your message, choose **Stop** to discard that turn and send a correction. A provider may still finish a call it has already received.
 
 ## What wakes a conversation
 
-There are two places to look after a restart. SQLite stores the inbox, goals, permissions and delivery receipts. Temporal keeps the Workflow’s execution history, pending Activities and timers. Keep both databases together across restarts.
+**Temporal is the inbox.** A calendar change goes straight to `assistant-{owner}`. The Workflow can receive it while every worker is offline. When a worker returns, it replays the conversation, runs one turn and publishes the answer. The browser can reconnect at any point.
 
 | Layer | Follow one event through the code |
 | --- | --- |
-| Automations | [Save the event and signal or start the Workflow](src/always_on_agents/assistant.py). The [inbox](src/always_on_agents/inbox.py) supplies the next event or due time. A timer wakes the Workflow to reread the current schedule. |
-| Agent | The [conversation Workflow](src/always_on_agents/workflows/assistant.py) processes one turn at a time. An [Activity](src/always_on_agents/activities/assistant.py) runs the [agent function](src/always_on_agents/agent/personal.py). A separate save checks authority and records the outcome. |
-| Compute | A [research helper](src/always_on_agents/workflows/assistant_research.py) records the evidence, draft and verification. It borrows a [workspace](src/always_on_agents/workflows/workspace.py) only to save the files, takes a snapshot and returns its answer through the inbox. Local directories simulate VMs and object storage. |
+| Automations | [Signal a message or submit an Update](src/always_on_agents/assistant.py). A durable timer waits for the next brief, goal check or approval deadline. Changing a routine wakes the Workflow to recalculate the wait. |
+| Agent | The [conversation Workflow](src/always_on_agents/workflows/assistant.py) runs [one agent turn](src/always_on_agents/activities/assistant.py) at a time. [Application policy](src/always_on_agents/agent/assistant_state.py) checks the proposal against the current goals, permissions and exact draft. A separate Activity publishes the result. |
+| Compute | A [research helper](src/always_on_agents/workflows/assistant_research.py) records evidence, drafting and verification separately. It borrows a [workspace](src/always_on_agents/workflows/workspace.py) to save the files, takes a snapshot, releases it and signals the conversation. Local directories simulate VMs and object storage. |
+
+The browser queries the Workflow for pending work and joins it to the [completed transcript](src/always_on_agents/transcript.py). SQLite stands in for application storage, including the transcript, local delivery receipts, memory and workspace records. The Temporal dev server keeps its own history in `temporal.db`. Keep both across restarts. [Upgrading an existing checkout](docs/reference.md#upgrade-an-existing-assistant) explains how old conversations move over.
 
 **Bring your agent.** Start with [one Activity around your existing function](docs/use-a-pattern.md). A failure inside the turn can repeat the entire call. For expensive work, [record model and tool calls separately](docs/use-a-pattern.md#choose-what-a-retry-repeats). Those extra steps cost more to schedule and store, but you can reuse completed results after a failure.
 
@@ -107,7 +109,7 @@ uv run --locked agent-web
 
 **Hold the helper back.** Replace the worker with `uv run --locked agent-worker --queue agent-interactive --queue agent-scheduled`. Request background research, then send another question. In a separate terminal, run `uv run --locked agent-worker --queue agent-background`. The result should arrive without another prompt. Stop both workers, the web app and the dev server before restarting the launcher.
 
-**Run the suite.** Use `uv run --locked --extra slack pytest -q`. The [research tests](tests/test_assistant_research.py) lose a return acknowledgement and fail a snapshot. The [permission tests](tests/test_personal_assistant.py) challenge stale approvals and changed drafts. [Slack tests](tests/test_slack_bot.py) exercise the SDK without posting messages.
+**Run the suite.** Use `uv run --locked --extra slack pytest -q`. The [research tests](tests/test_assistant_research.py) lose a return acknowledgement and fail a snapshot. The [permission tests](tests/test_assistant_state.py) challenge stale approvals and changed drafts. [Slack tests](tests/test_slack_bot.py) exercise the SDK without posting messages.
 
 ## Design notes
 

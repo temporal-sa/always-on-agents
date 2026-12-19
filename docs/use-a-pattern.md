@@ -1,6 +1,8 @@
 # Give your existing agent a durable inbox
 
-Start with one question your agent already answers. Submit it while the worker is stopped. Start the worker, retry the same submission and check that the conversation contains one answer. Then decide which parts of the turn are worth recording separately.
+Start with one question your agent already answers. Give each owner a Temporal Workflow and wrap the existing call in one Activity. Stop the worker, send the question, then restart the worker and send it again with the same ID. You should see one answer.
+
+The [Workflow](../src/always_on_agents/workflows/assistant.py) keeps the queue, deadlines and pending decisions. The [agent Activity](../src/always_on_agents/activities/assistant.py) calls your code. A separate Activity publishes the answer to the [transcript](../src/always_on_agents/transcript.py). If publication fails, Temporal can retry it without calling the agent again.
 
 The [two adapters](../examples/connect_agent.py) accept an async function or an existing Temporal Workflow. Both start with owner questions only. The examples assume read-only tools and a text answer. If your agent performs writes, move those behind an authorization check and make retries safe before connecting real sources.
 
@@ -12,13 +14,13 @@ The [two adapters](../examples/connect_agent.py) accept an async function or an 
 
 ## Set up the integration
 
-Run the adapter checks from this checkout. They use a local Temporal server and require no provider keys.
+Run the adapter checks from this checkout. They start their own Temporal server and require no provider keys.
 
 ```bash
 uv run --locked pytest -q tests/test_personal_assistant.py -k 'external_agent_adapter or read_only_example'
 ```
 
-From your own Python 3.12+ project, replace the path in the first line. Run the commands from the directory that holds your worker entry point.
+For the rest of this guide, keep a Temporal server running. For a local exercise, run `temporal server start-dev` in a separate terminal. From your own Python 3.12+ project, replace the path in the first line and run these commands beside your worker entry point.
 
 ```bash
 sample=/absolute/path/to/always-on-agents
@@ -28,7 +30,7 @@ export AGENT_DATA_DIR="$PWD/.assistant-data"
 export AGENT_INTERACTIVE_QUEUE=my-assistant
 ```
 
-Use the same absolute `AGENT_DATA_DIR`, queue and Temporal namespace in every process. The worker and client read the environment when you build `Settings`. Supply these variables in each shell before starting Python. Exclude the data directory from version control. Use a fresh owner ID when switching queues because the Workflow ID, `assistant-{owner_id}`, stays the same.
+Use the same Temporal namespace and queue for the client and worker. In both shells, set `AGENT_DATA_DIR` to the same absolute path before starting Python. The sample keeps completed turns and local delivery receipts there. Exclude it from version control. Use a fresh owner ID when switching queues because the Workflow ID, `assistant-{owner_id}`, stays the same.
 
 ## 1. Keep your existing loop
 
@@ -67,11 +69,9 @@ The adapter derives the agent’s Workflow ID from the owner and event ID. An Ac
 
 ## Submit an owner message
 
-Start the client once with `client = await connect()`. In an authenticated request handler, look up the owner on the server and supply a stable message ID.
+In an authenticated request handler, look up the owner on the server. Give each message a stable ID and reuse it on retries. Call `client = await connect()` once at startup.
 
 ```python
-import asyncio
-
 from always_on_agents.assistant import assistant_view, submit_event
 from always_on_agents.config import Settings
 from always_on_agents.worker import connect
@@ -82,12 +82,23 @@ async def accept_question(client, owner_id, message_id, text):
         source="user", sender=owner_id, text=text,
     )
 
-async def timeline(owner_id):
-    view = await asyncio.to_thread(assistant_view, Settings.from_env(), owner_id)
+async def timeline(client, owner_id):
+    view = await assistant_view(client, Settings.from_env(), owner_id)
     return view["timeline"]
 ```
 
-Try `await accept_question(client, "alex", "q-42", "What overlaps my flight?")` twice. The first call returns `True`, the duplicate `False`. Both wake the same Workflow. Acceptance means the event is queued. After processing, `await timeline("alex")` should show one completed answer for `app:q-42`. To inspect it in the sample UI, run `uv run agent-web` with the same environment and select `alex`. The separate labs need their own workers.
+`submit_event` uses a Temporal Update with Start. The worker can acknowledge intake before the model answers.
+
+| Result | What happened |
+| --- | --- |
+| `True` | The Workflow queued a new message. |
+| `False` | The Workflow recognized the same message. |
+| `None` | The Update timed out. Temporal accepted a fallback Signal with the same ID. You can check the outcome after the worker catches up. |
+| `ValueError` | The request failed validation or the worker found different content under that ID. |
+
+Try `await accept_question(client, "alex", "q-42", "What overlaps my flight?")` with the worker stopped and Temporal running. Expect `None`. Start the worker, wait for the answer and repeat the call. Expect `False`. The Update and Signal can both arrive. The Workflow uses the message ID to recognize them as one request.
+
+`await timeline(client, "alex")` should show one completed answer for `app:q-42`. The client queries the Workflow for current goals, queued messages and open review IDs, then joins those to the completed transcript. A Query needs a worker. If it times out, refresh after the worker returns. To inspect the same history in the sample UI, run `uv run agent-web` with the same environment and select `alex`.
 
 ## 3. Let the assistant act between messages
 
@@ -103,7 +114,13 @@ Return a dictionary. Only `reply` is required for a plain answer. Add fields for
 | Propose a standing rule | `{"reply": "Please confirm.", "action": "rule", "recipient": "jo@example.com", "mode": "ask"}` |
 | Delegate an investigation | `{"reply": "I’ll compare the options.", "research": "Which proposals include Saturday support?"}` |
 
-The [save step](../src/always_on_agents/inbox.py) checks source, current permissions and goal identity. The browser confirms the exact recipient and scope. A draft or rule review expires after 24 hours. A confirmed allow rule only skips the click for a direct command such as “Send the draft to jo@example.com” with exactly one pending owner-requested draft for that address. The application uses its saved text. Ambiguous requests require review. Blocking an address invalidates older pending drafts.
+**Follow-ups.** The [Workflow](../src/always_on_agents/workflows/assistant.py) waits for new work or the earliest deadline. For the flight example, Temporal keeps a 30-minute timer even if you stop the worker. The follow-up turn receives `source="follow_up"` when a worker is available. If the owner pauses the goal during that turn, the Workflow discards the stale answer. Continue-As-New carries the remaining queue, goals, permissions and open reviews into the next run.
+
+**Interruptions.** When the view has an `interruptible_id`, the owner can call `await interrupt(client, settings, owner_id, interruptible_id)` from `always_on_agents.assistant`. A successful Stop discards that turn's proposal. It cannot undo writes or charges already made by your adapter. Send the correction with a new ID.
+
+**Approvals.** The [owner's state](../src/always_on_agents/agent/assistant_state.py) checks the source, current permissions and exact proposal. Show the owner the saved draft or rule, then send their decision through `await review(client, settings, owner_id, event["id"], event["card"]["digest"], approve)` from `always_on_agents.assistant`. This Update requires a worker. If confirmation times out, refresh the conversation before retrying. Reviews expire after 24 hours.
+
+An allow rule only skips the click for a direct command such as “Send the draft to jo@example.com” with exactly one pending owner-requested draft for that address. The application uses its saved text. Ambiguous requests require review. Blocking an address invalidates pending drafts to that address.
 
 For delegated research, call `await verify_model_access(settings)` at startup and use [build_workers](../src/always_on_agents/worker.py) with `run_turn=your_callback`, a configured model, an executor and `settings.all_queues`. The callback must also render events with `source="research"`. Start the helper only from an owner request. Its result comes back as a separate event. The compact worker alone has no research or workspace worker.
 
@@ -139,16 +156,17 @@ async def make_research_step(settings):
 ```
 
 Give each step a distinct key that stays the same across attempts. A verification
-call would use `f"{turn_id}/verify"`. Keep the store shared across workers.
-A retry can then distinguish a provider outage on one call from an unrelated
-failure later in the turn. The [routing guide](reference.md#model-routing)
+call would use `f"{turn_id}/verify"`. If the provider is unavailable, the router
+records the failed call and attempt in an Activity heartbeat. A retry uses the
+backup only for that call when it sees the previous attempt's failure. A later
+tool failure leaves the primary route in place. The [routing guide](reference.md#model-routing)
 covers backups and how to inspect the result.
 
 ## Choose what a retry repeats
 
 | Integration | Recorded work | Recovery cost |
 | --- | --- | --- |
-| Existing function | One Activity for the entire call, plus separate inbox read and result save Activities | A failure inside the call can repeat the full loop. A lost save acknowledgement repeats only the save. |
+| Existing function | One Activity reads the context and runs the entire call. Another publishes the result. | A failure inside the call can repeat the full loop. A lost save acknowledgement repeats only the save. |
 | Expensive helper | A child Workflow records evidence, synthesis, verification, archive and return separately | A snapshot retry reuses both model results. This adds a Workflow, Activity dispatches, history, the workspace lifecycle and a return turn. |
 | Tool-by-tool loop | [WorkflowAgentLoop](../src/always_on_agents/workflows/agent_loop.py) records each model and tool call in the Session lab | More recorded steps and payloads. Recovery repeats only unfinished calls. Irreversible tools still need their own receipt. |
 
@@ -168,19 +186,21 @@ For a new expensive tool, follow [the helper Workflow](../src/always_on_agents/w
 ```python
 from hashlib import sha256
 
-from always_on_agents.assistant import submit_event
+from always_on_agents.assistant import signal_event
 from always_on_agents.config import Settings
 
 async def calendar_changed(client, owner, calendar_id, event_id, revision, summary):
     identity = repr((calendar_id, event_id, revision)).encode()
-    return await submit_event(
+    await signal_event(
         client, Settings.from_env(), owner,
         event_id="cal:" + sha256(identity).hexdigest(),
         source="calendar", sender="Calendar", text=summary,
     )
 ```
 
-Keep text within 4,000 characters. Never let webhook content select `user`, an owner, or an internal source. Reserve `user` for an authenticated owner request. Retry with the same payload and key if acceptance is uncertain. The event write and wake span SQLite and Temporal. A duplicate wake repairs an interrupted submission. A real connector should retain pending work until both succeed, as the [Slack bridge](../src/always_on_agents/slack_bot.py) does. Reconcile provider history separately after missed notifications.
+`signal_event` uses Signal with Start. A successful return means Temporal has recorded the event, even with the worker stopped. It gives no duplicate or conflict decision. Acknowledge the webhook after this call succeeds. If you lose the response, retry with the same payload and key. The [Slack bridge](../src/always_on_agents/slack_bot.py) uses the same intake path, as does the [research helper](../src/always_on_agents/activities/assistant_research.py) when it returns a result.
+
+Keep text within 4,000 characters. Reserve `source="user"` for an authenticated owner request. Never let webhook content select the owner or an internal source. Reconcile missed notifications against provider history separately.
 
 **Reads.** Leave the connected samples off for real input. Retrieve the current document or calendar state in the agent Activity under the owner's credentials. The sample uses up to 14 earlier exchanges. Store durable facts or source references separately when they must outlive that window. The UI shows the last 100 events plus older pending decisions.
 

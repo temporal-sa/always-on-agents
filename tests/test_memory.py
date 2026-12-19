@@ -10,19 +10,25 @@ from datetime import timedelta
 import pytest
 from temporalio.exceptions import ApplicationError
 
-from always_on_agents import app
+from always_on_agents import app, cli
 from always_on_agents.activities.memory import _validate
 from always_on_agents.domain import ConsolidationInput, ConsolidationOutcome
 from always_on_agents.store import AppStore, InjectedFault, StaleBatchError
 from always_on_agents.workflows.memory import MemoryConsolidationWorkflow, consolidation_workflow_id
 
-from .conftest import assert_replays, eventually
+from .conftest import assert_replays, eventually, running_workers
 
 FEEDBACK = "Next time, lead with the decisions that need my attention."
 
 
 def _handle(client, user_id):
     return client.get_workflow_handle_for(MemoryConsolidationWorkflow.run, consolidation_workflow_id(user_id))
+
+
+async def _record(client, settings, user, text, **options):
+    """Wait until the source is saved and the consolidation run has started."""
+    job = await app.record_interaction(client, settings, user, text, **options)
+    await job.result()
 
 
 @pytest.mark.parametrize(
@@ -42,14 +48,47 @@ def test_malformed_proposals_cannot_replace_saved_memory(proposal):
     assert not err.value.non_retryable
 
 
+async def test_cli_accepts_feedback_offline_and_retries_after_the_write(client, settings, store, monkeypatch, capsys):
+    user = "feedback-test"
+    args = cli.build_parser().parse_args(["feedback", user, FEEDBACK, "--id", "meeting", "--batch-size", "1"])
+    await args.fn(client, settings, args)
+    job = await app.record_interaction(client, settings, user, FEEDBACK, interaction_id="meeting", batch_size=1)
+    assert job.id in capsys.readouterr().out
+    assert not store.interactions([job.id])
+    with pytest.raises(ValueError, match="different request"):
+        await app.record_interaction(client, settings, user, "Changed text.", interaction_id="meeting", batch_size=1)
+
+    notify = app.notify_consolidation
+    attempts = []
+
+    async def interrupt_once(client, settings, owner, key, **options):
+        assert store.interactions([key])[0]["text"] == FEEDBACK
+        attempts.append(key)
+        if len(attempts) == 1:
+            raise InjectedFault("worker stopped between writing the source and signaling consolidation")
+        await notify(client, settings, owner, key, **options)
+
+    monkeypatch.setattr(app, "notify_consolidation", interrupt_once)
+    async with running_workers(client, settings):
+        watch = cli.build_parser().parse_args(["job", job.id, "--wait"])
+        await watch.fn(client, settings, watch)
+        assert "Feedback saved" in capsys.readouterr().out
+        assert (await _handle(client, user).result()).revisions_published == [1]
+        await _record(client, settings, user, FEEDBACK, interaction_id="meeting", batch_size=1)
+    assert attempts == [job.id, job.id]
+    assert len(store.ops("model_call")) == 1
+    assert store.current_memory(user)[1][0].sources == [job.id]
+    await assert_replays(_handle(client, user))
+
+
 async def test_batches_by_count(client, settings, store, workers):
     for i in range(2):
-        await app.record_interaction(client, store, settings, "alice", f"note {i}", batch_size=3)
+        await _record(client, settings, "alice", f"note {i}", batch_size=3)
     status = await eventually(lambda: _status_is(client, "alice", "batching"))
     assert status["pending"] == 2
     assert store.current_memory("alice")[0] == 0  # nothing published yet
 
-    await app.record_interaction(client, store, settings, "alice", FEEDBACK, batch_size=3)
+    await _record(client, settings, "alice", FEEDBACK, batch_size=3)
     outcome = await _handle(client, "alice").result()
     assert outcome.revisions_published == [1]
     revision, notes = store.current_memory("alice")
@@ -58,8 +97,8 @@ async def test_batches_by_count(client, settings, store, workers):
     await assert_replays(_handle(client, "alice"))
 
 
-async def test_batches_by_time(client, settings, store, workers):
-    await app.record_interaction(client, store, settings, "bob", FEEDBACK, batch_size=10, max_wait=timedelta(seconds=2))
+async def test_batches_by_time(client, settings, workers):
+    await _record(client, settings, "bob", FEEDBACK, batch_size=10, max_wait=timedelta(seconds=2))
     outcome = await _handle(client, "bob").result()
     assert outcome.revisions_published == [1]
 
@@ -106,7 +145,7 @@ async def test_flush_does_not_drop_a_notification_arriving_during_a_batch(
     try:
         assert await app.consolidate_now(client, settings, user_id)
         assert await asyncio.to_thread(sampled.wait, 5)
-        await app.record_interaction(client, store, settings, user_id, FEEDBACK)
+        await _record(client, settings, user_id, FEEDBACK)
 
         async def signaled():
             status = await _handle(client, user_id).query(MemoryConsolidationWorkflow.status)
@@ -125,7 +164,7 @@ async def test_flush_does_not_drop_a_notification_arriving_during_a_batch(
 async def test_publication_retries_from_saved_proposal(client, settings, store, workers):
     # The memory database is down for the first two publication attempts.
     store.set_fault("publish_memory", 2)
-    await app.record_interaction(client, store, settings, "carol", FEEDBACK, batch_size=1)
+    await _record(client, settings, "carol", FEEDBACK, batch_size=1)
     await _handle(client, "carol").result()
 
     assert len(store.ops("model_call")) == 1  # the paid model pass ran once
@@ -145,7 +184,7 @@ async def test_preparation_reuses_saved_proposal_after_lost_completion(client, s
             raise InjectedFault("saved proposal, but preparation completion was not recorded")
 
     monkeypatch.setattr(AppStore, "save_proposal", save_then_fail)
-    await app.record_interaction(client, store, settings, "saved-proposal", FEEDBACK, batch_size=1)
+    await _record(client, settings, "saved-proposal", FEEDBACK, batch_size=1)
     handle = _handle(client, "saved-proposal")
     assert (await handle.result()).revisions_published == [1]
     assert len(store.ops("model_call")) == 1
@@ -178,8 +217,8 @@ async def test_exhausted_retries_wait_for_an_operator(client, settings, store, w
     await assert_replays(handle)
 
 
-async def test_second_start_is_rejected_while_running(client, settings, store, workers):
-    await app.record_interaction(client, store, settings, "erin", "hello", batch_size=5)
+async def test_second_start_is_rejected_while_running(client, settings, workers):
+    await _record(client, settings, "erin", "hello", batch_size=5)
     await eventually(lambda: _status_is(client, "erin", "batching"))
     assert not await app.consolidate_now(client, settings, "erin")  # Fail conflict policy
     await _handle(client, "erin").signal(MemoryConsolidationWorkflow.flush)
@@ -191,7 +230,7 @@ async def test_second_start_is_rejected_while_running(client, settings, store, w
 
 async def test_new_preference_reaches_the_next_briefing(client, settings, store, workers):
     before = await (await app.start_turn(client, settings, "frank", "turn-frank-before")).result()
-    await app.record_interaction(client, store, settings, "frank", FEEDBACK, batch_size=1)
+    await _record(client, settings, "frank", FEEDBACK, batch_size=1)
     await _handle(client, "frank").result()
     after = await (await app.start_turn(client, settings, "frank", "turn-frank-after")).result()
 

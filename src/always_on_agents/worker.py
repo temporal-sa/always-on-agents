@@ -79,9 +79,7 @@ def build_workers(
     personal = AssistantActivities(store, run_turn or model_turn(model))
     helper = AssistantResearchActivities(store, model, client, settings)
     activities = [
-        personal.next_assistant_event,
-        personal.run_assistant_turn,
-        personal.save_assistant_turn,
+        *personal.registered(),
         helper.collect_evidence,
         helper.synthesize_research,
         helper.verify_research,

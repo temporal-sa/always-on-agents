@@ -10,17 +10,20 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from temporalio import activity
+from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 
-from always_on_agents import inbox, llm
+from always_on_agents import llm, transcript
+from always_on_agents.activities.agent import AgentActivities
 from always_on_agents.assistant import assistant_view, submit_event
 from always_on_agents.config import PURPOSES, ModelRoute, ModelTarget, Settings
 from always_on_agents.domain import ModelRequest, ModelResponse
 from always_on_agents.routing import ModelRouter
 from always_on_agents.web.server import create_app
 
-from .conftest import assert_replays, eventually, running_workers
+from .conftest import assert_replays, completed_turn, eventually, running_workers
 from .fake_model import FakeModel, _text
 
 ROUTE = ModelRoute.parse("ollama/small:latest,openai/large")
@@ -115,6 +118,18 @@ def router(store):
     )
 
 
+@pytest.fixture
+def retry_env():
+    """Pass the last heartbeat into the next simulated attempt, as Temporal does."""
+    env = ActivityEnvironment()
+
+    def record(*details):
+        env.info = replace(env.info, heartbeat_details=details)
+
+    env.on_heartbeat = record
+    return env
+
+
 @pytest.mark.parametrize(
     "failure",
     [
@@ -129,10 +144,11 @@ def router(store):
 async def test_never_escalate_non_outages(store, failure):
     model, primary, backup = router(store)
     env = ActivityEnvironment()
+    env.on_heartbeat = Mock()
     primary.complete.side_effect = failure
     with pytest.raises(type(failure)):
         await env.run(model.complete, REQUEST)
-    assert not store.ops("model_unavailable")
+    env.on_heartbeat.assert_not_called()
     backup.complete.assert_not_called()
 
 
@@ -162,8 +178,8 @@ async def test_failed_receipt_keeps_the_successful_response(store, monkeypatch):
     backup.complete.assert_not_called()
 
 
-async def test_retry_is_scoped_to_run_step_and_prior_failure(store):
-    env = ActivityEnvironment()
+async def test_retry_is_scoped_to_run_step_and_prior_failure(store, retry_env):
+    env = retry_env
     model, primary, backup = router(store)
     primary.complete.side_effect = ApplicationError(
         "retry", type="RateLimitError", next_retry_delay=timedelta(seconds=7)
@@ -172,8 +188,12 @@ async def test_retry_is_scoped_to_run_step_and_prior_failure(store):
         await env.run(model.complete, REQUEST)
     assert failure.value.next_retry_delay == timedelta(seconds=7)
     backup.complete.assert_not_called()
-    model, primary, backup = router(store)  # replacement worker, same durable store
+    # A replacement worker has only the heartbeat. Its operation log is unavailable.
+    unavailable = Mock()
+    unavailable.log_op.side_effect = sqlite3.OperationalError("offline")
+    model, primary, backup = router(unavailable)
     first = env.info
+    assert "private" not in str(first.heartbeat_details)
     env.info = replace(first, attempt=2, workflow_run_id="another-run")
     assert (await env.run(model.complete, REQUEST)).content == _text("primary").content
     env.info = replace(first, attempt=2)
@@ -186,10 +206,29 @@ async def test_retry_is_scoped_to_run_step_and_prior_failure(store):
     backup.complete.assert_awaited_once_with(REQUEST)
 
 
+async def test_progress_and_outages_on_other_routes_stay_on_primary(store, retry_env):
+    model, primary, backup = router(store)
+    primary.complete.side_effect = ApplicationError("unavailable", type="APIConnectionError")
+    with pytest.raises(ApplicationError):
+        await retry_env.run(model.complete, REQUEST)
+    outage = retry_env.info.heartbeat_details
+    primary.complete.side_effect = None
+    retry_env.info = replace(retry_env.info, attempt=2, heartbeat_details=["model call 1"])
+    await retry_env.run(model.complete, REQUEST)
+    # A configuration edit must not redirect the previous worker's retry to a new provider.
+    retry_env.info = replace(retry_env.info, heartbeat_details=outage)
+    updated = ModelTarget("anthropic", "other")
+    model.routes["research"] = ModelRoute(ROUTE.primary, updated)
+    model.clients[updated] = backup
+    await retry_env.run(model.complete, REQUEST)
+    assert primary.complete.await_count == 3
+    backup.complete.assert_not_called()
+
+
 async def test_research_route_and_recovery_on_real_temporal(client, settings, store):
     class OneOutage(FakeModel):
         async def complete(self, request):
-            if request.log_key.endswith("/verify") and not store.ops("model_unavailable"):
+            if request.log_key.endswith("/verify") and activity.info().attempt == 1:
                 raise ApplicationError("busy", type="APIConnectionError")
             answer = await super().complete(request)
             if request.log_key.endswith("/verify"):
@@ -200,7 +239,7 @@ async def test_research_route_and_recovery_on_real_temporal(client, settings, st
     user = "route-review"
 
     async def done():
-        rows = assistant_view(settings, user)["timeline"]
+        rows = (await assistant_view(client, settings, user))["timeline"]
         return rows if len(rows) == 2 and rows[-1]["status"] == "done" else None
 
     async with running_workers(client, settings, OneOutage()):
@@ -221,12 +260,40 @@ async def test_research_route_and_recovery_on_real_temporal(client, settings, st
             "fallback": True,
         }
         assert rows[-1]["model_route"]["purpose"] == "personal"
-        key = inbox.task_key(user, "1")
+        key = transcript.task_key(user, "1")
         assert rows[-1]["research_workflow_id"] == f"assistant-research-{key}"
         assert [r["attempt"] for r in store.ops("model_call", key_prefix=f"research-{key}/draft")] == [1]
         assert [r["attempt"] for r in store.ops("model_call", key_prefix=f"research-{key}/verify")] == [1, 2]
         await assert_replays(client.get_workflow_handle(f"assistant-research-{key}"))
         await assert_replays(client.get_workflow_handle(f"assistant-{user}"))
+
+
+async def test_whole_turn_retry_switches_only_the_failed_step(client, settings, store):
+    class OutagesThenInvalidPlan(FakeModel):
+        async def complete(self, request):
+            attempt = activity.info().attempt
+            if request.log_key.endswith("#1") and attempt in (1, 2):
+                raise ApplicationError("busy", type="APIConnectionError")
+            if request.log_key.endswith("#2") and attempt == 3:
+                raise ApplicationError("invalid plan", type="InvalidPlan")
+            return await super().complete(request)
+
+    settings = replace(settings, routes={"briefing": ROUTE})
+    async with running_workers(client, settings, OutagesThenInvalidPlan()):
+        job = await client.start_activity(
+            AgentActivities.run_briefing_turn,
+            args=["owner"],
+            id="route-multiple-steps",
+            task_queue=settings.scheduled_queue,
+            start_to_close_timeout=timedelta(minutes=1),
+            heartbeat_timeout=timedelta(seconds=30),
+            retry_policy=RetryPolicy(initial_interval=timedelta(milliseconds=100), maximum_attempts=4),
+        )
+        await job.result()
+    calls = store.ops("model_call", key_prefix="route-multiple-steps")
+    switches = [(row["attempt"], row["key"]) for row in calls if json.loads(row["detail"])["fallback"]]
+    assert switches == [(2, "route-multiple-steps#1"), (3, "route-multiple-steps#1")]
+    assert calls[-1]["attempt"] == 4
 
 
 async def test_web_config_is_safe_and_recorded_routes_survive_config_edits(client, settings, store):
@@ -239,19 +306,20 @@ async def test_web_config_is_safe_and_recorded_routes_survive_config_edits(clien
         assert set(rows) == set(PURPOSES)
         assert rows["research"]["fallback"] == {"provider": "openai", "model": "large"}
         assert settings.ollama_url not in json.dumps(config)
-    inbox.receive(store, "a", "1", "user", "Me", "Question")
-    inbox.finish(
-        store, "a", "1", {"reply": "OK", "action": "none", "goal_action": "", "preference": "", "attention": "notify"}
-    )
-    store.log_op("model_call", inbox.task_key("a", "1"), 1, "personal")
-    assert "model_route" not in assistant_view(settings, "a")["timeline"][0]
+    transcript.record(store, "a", completed_turn(1, text="Question"), {})
+
+    def archived():
+        return transcript.view(store, "a", {"enabled": False}, [])["timeline"][0]
+
+    store.log_op("model_call", transcript.task_key("a", "1"), 1, "personal")
+    assert "model_route" not in archived()
     store.log_op(
         "model_response",
-        inbox.task_key("a", "1"),
+        transcript.task_key("a", "1"),
         2,
         json.dumps({"purpose": "personal", "provider": "ollama", "model": "old", "fallback": False}),
     )
-    assert assistant_view(settings, "a")["timeline"][0]["model_route"]["model"] == "old"
+    assert archived()["model_route"]["model"] == "old"
 
 
 @pytest.mark.parametrize("value", [None, "not a delay", "NaN", "inf", "1e300", "-5", "0"])
@@ -265,12 +333,12 @@ def test_usable_retry_after():
     assert timedelta(seconds=28) < llm.retry_delay(date) <= timedelta(seconds=30)
 
 
-async def test_hung_request_and_backup_outage(store, monkeypatch):
+async def test_hung_request_and_backup_outage(store, monkeypatch, retry_env):
     async def hang(request):
         await asyncio.Event().wait()
 
     monkeypatch.setattr("always_on_agents.routing.MODEL_TIMEOUT_SECONDS", 0.05)
-    env = ActivityEnvironment()
+    env = retry_env
     model, primary, backup = router(store)
     primary.complete.side_effect = hang
     with pytest.raises(ApplicationError) as caught:
@@ -298,7 +366,7 @@ async def test_a_route_with_a_backup_needs_a_step_key_in_an_activity(store):
     backup.complete.assert_not_called()
 
 
-async def test_provider_http_failure_switches_clients_on_temporal_retry(store):
+async def test_provider_http_failure_switches_clients_on_temporal_retry(store, retry_env):
     from always_on_agents.llm_ollama import OllamaModel
 
     calls = []
@@ -314,7 +382,7 @@ async def test_provider_http_failure_switches_clients_on_temporal_retry(store):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         clients = {t: OllamaModel(t.model, "http://127.0.0.1", client) for t in (route.primary, route.fallback)}
         router = ModelRouter({"research": route}, clients, store)
-        env = ActivityEnvironment()
+        env = retry_env
         with pytest.raises(ApplicationError) as err:
             await env.run(router.complete, REQUEST)
         assert err.value.type == "APIStatusError" and not err.value.non_retryable

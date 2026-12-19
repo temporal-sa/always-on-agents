@@ -14,18 +14,19 @@ The vendor decision is one test of the assistant. A developer must be able to su
 
 ## Architecture
 
-The [sample data](../src/always_on_agents/agent/sample_data.py) supplies events. Temporal holds the execution history, timers and queued work. The application stores inbox entries, goals, permissions and receipts in SQLite. The [Session lab](reference.md#what-wakes-a-conversation) also demonstrates reminders and delegated research with its own state.
+Follow one calendar change. The adapter gives it a stable ID and signals the owner's Workflow. Temporal accepts the message even if the worker is down. When the worker returns, the Workflow runs the agent, checks the proposed action against current permissions, and records the result. The next message can start before an independent research job finishes.
 
 ```mermaid
 flowchart TD
-    event[Owner message or app event] --> inbox[(Application inbox)]
-    inbox -->|Signal-With-Start| conversation[Temporal Workflow per owner]
-    conversation -->|Read next event| turn[Run agent in an Activity]
-    turn --> save[Check permissions and save outcome]
-    save -->|Owner requests research| helper[Child Workflow]
+    event[Owner message or app event] -->|Update or Signal| conversation[Temporal Workflow per owner]
+    conversation -->|Next accepted event| turn[Run agent in an Activity]
+    turn -->|Proposal| policy[Check current permissions in the Workflow]
+    policy --> save[Activity publishes the turn and authorized local effects]
+    save --> records[(Transcript and receipts)]
+    save -->|Owner requested research| helper[Child Workflow]
     helper --> draft[Collect evidence, draft, verify]
     draft --> archive[Lease workspace, save files, release]
-    archive -->|Return answer| inbox
+    archive -->|Signal the answer| conversation
     conversation -->|No event ready| wait[Wait for signal or durable timer]
     wait -->|Recheck current schedule| conversation
 ```
@@ -36,18 +37,28 @@ flowchart TD
 | Agent | One conversation, current goals, memory, tool selection, delegated work and permissions | Ordinary turns can use an existing agent function. An expensive helper records steps independently and brings its result back while the conversation stays available. |
 | Compute | Workspace ownership, file restoration, save and release | A research result survives the worker. Waiting for a person or a timer holds no workspace. |
 
-Within the agent layer, [model routing](reference.md#model-routing) lets a developer reserve a different model for costly research. The helper records drafting and verification separately. A provider failure during verification can switch that step to a configured backup without repeating the draft. This routing policy is a design choice for the sample.
+The [Workflow](../src/always_on_agents/workflows/assistant.py) carries accepted work, goals, preferences, standing rules, expiring reviews and recent event IDs into the next run. Its [decision code](../src/always_on_agents/agent/assistant_state.py) takes time as an argument so it can replay the same choice on another machine. The [transcript](../src/always_on_agents/transcript.py) stores completed turns and the exact result of each review. The browser combines a Workflow Query with these records. Closing the tab has no effect on pending work.
 
-## How the two workflow guides shaped this example
+## How the three references shaped the architecture
 
 | Evidence in the supplied guides | Choice here | How to tell whether it works |
 | --- | --- | --- |
+| The Durable Execution behind always-on agents. Temporal can accept work now, retain a wait and dispatch work when due. | Use a Signal for asynchronous intake and an Update when the caller needs a decision. Use a delayed Standalone Activity for a one-off reminder in the Session lab. | Stop workers and send duplicate events. Inspect the Signals in Temporal before any transcript entry exists. Start a worker and verify one result. |
+| The article separates scheduled checks, delivery, memory publication and workspace ownership. | Use separate Temporal Schedules for portfolio checks and reports. Deliver urgent alerts independently. Publish a saved memory proposal in its own Activity. | Fail delivery or publication after inference. Inspect the [recovery drills](reference.md#recovery-drills) to confirm which step repeats. |
+| The article gives a choice of recovery boundaries. | Call an existing agent in one Activity. Give an expensive helper separate evidence, draft, verification and archive steps. | Fail verification. [Model routing](reference.md#model-routing) can switch the failed call to a backup on retry. The completed draft is reused. |
 | DOTS, scheduled work and schedule changes. A pending timer can become obsolete. A run reads the schedule again when the timer fires. | Store the routine and its next occurrence separately. Edits wake the conversation. Verify the revision again before publishing a result. | Move the briefing, disconnect the samples or pause a goal during a turn. The old work produces no new notification or draft. |
 | DOTS, turn resumption and workspace lifetime. A schedule, an interrupted task and a workspace can have different lifetimes. | Distinguish the next daily brief from a goal check. A separate lease owns the research files. | Let the worker miss a check-in. On return it handles the overdue work. The helper takes no lease until it has a result to archive. |
-| Grokbot, conversation turns and helpers. One active turn handles messages while a separate helper can keep working. | Serialize short turns per owner. Start a child Workflow for expensive research, then put the result back in the same inbox under a stable ID. | Hold the helper, ask another question, then release it. A lost completion acknowledgement gives one result in the conversation. |
+| Grokbot, conversation turns and helpers. The owner can interrupt a direct request. A separate helper can keep working. | Serialize short turns per owner. Bind Stop to one active owner message. Start a child Workflow for expensive research, then signal the result under a stable ID. | Stop a turn, send a correction and verify the old proposal has no effect. Hold a helper, ask another question, then release it. A lost completion acknowledgement gives one result in the conversation. |
 | Grokbot, rooms and routines. An event can be filtered before the agent runs. | Accept only the configured owner DM and selected channels. Optionally require a phrase in channel posts. Keep channel content separate from owner instructions. | Try a different workspace, an unselected channel or a post missing the phrase. None should reach the agent. |
 
-The guides include examples from separate execution histories. Some services are shared. The wiring, queue choices and local adapters here are design decisions for this sample. A follow-up starts a new turn with saved context. It does not resume a suspended model invocation. The sample queues corrections behind an active turn and lets the owner pause a goal directly.
+The guides describe separate production histories. The article also shows an experimental Agent Kit pattern for keeping messages and pending approvals with a session. This repository combines those ideas in one Python example. The [article map](reference.md#article-to-code) points to each implementation.
+
+## Where the example makes its own choices
+
+- One Workflow per owner holds the editable morning routine and goal checks. A single timer follows the earliest deadline. A follow-up reads current context and starts a fresh turn. Independent recurring jobs use Temporal Schedules.
+- The agent SDK and provider routing stay inside Activities. A transient outage is recorded in a Temporal heartbeat. The operation log helps the reader inspect model use. The router works without that log.
+- Local files simulate compute and object storage. SQLite stands in for application data and the email provider, so the local outbox and the reviewed draft can commit together. For a real provider, use a separate idempotent delivery Activity or reconcile an uncertain outcome. See [connect real tools](use-a-pattern.md#connect-real-tools).
+- The optional [Slack adapter](slack.md) retains unforwarded Socket Mode envelopes and DM receipts locally. This lets it acknowledge Slack during a Temporal connection outage. A Temporal Signal transfers responsibility for the message to the conversation.
 
 The public product references are [OpenAI dots](https://openai.com/index/introducing-dots/), [Grok Bot](https://docs.grok.com/grok-bot/overview), and [Claude Duet](https://claude.com/resources/articles/claude-duet). [Grok Bot's engineering talk](https://www.youtube.com/watch?v=L1OBRtfPS34&t=977s) discusses Temporal and [independent helpers](https://www.youtube.com/watch?v=L1OBRtfPS34&t=1410s).
 

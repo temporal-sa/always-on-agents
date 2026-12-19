@@ -36,9 +36,9 @@ uv run --locked --extra slack agent-slack --user alice
 
 ## Recovery and delivery limits
 
-[The bridge](../src/always_on_agents/slack_bot.py) saves each accepted Slack event in `slack.db` before acknowledging the Socket Mode envelope. It submits a stable workspace and event ID to the assistant and clears the queued text after acceptance. A restart between those steps can repeat the submission with the same ID. Events Slack never delivered during a disconnection require separate history reconciliation.
+[The bridge](../src/always_on_agents/slack_bot.py) saves each eligible Socket Mode envelope in `slack.db` before acknowledging Slack. This covers a connection outage between the bridge and Temporal. It rechecks the channel filter, sends a Signal with the workspace and event ID, then clears the local message text as soon as Temporal accepts it. No assistant worker needs to be online. A restart can repeat the Signal with the same ID. Events Slack never delivered during a disconnection require separate history reconciliation.
 
-The first connection skips existing activity. Reconnects read the local event ledger forward from a saved position, even if the backlog exceeds the 100 recent events in the browser. Resolved email and rule reviews stay local. The bridge records each send as uncertain before making the request and marks it sent after confirmation. If Slack accepts a DM and the bridge loses the response, an automatic retry could post twice. Check the DM and local activity before manually following up on an unconfirmed delivery.
+The first connection skips completed history. Reconnects read the completed transcript from a saved position, even if the backlog exceeds the 100 recent events in the browser. Resolved email and rule reviews stay local. The bridge records each send as uncertain before making the request and marks it sent after confirmation. If Slack accepts a DM and the bridge loses the response, an automatic retry could post twice. Check the DM and local activity before manually following up on an unconfirmed delivery.
 
 Run the adapter tests without Slack credentials or network access to Slack.
 

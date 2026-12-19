@@ -8,12 +8,11 @@ import pytest
 from temporalio.client import WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 
-from always_on_agents import assistant, inbox
-from always_on_agents.agent.personal import validate_plan
+from always_on_agents import assistant, transcript
 from always_on_agents.workflows.assistant_research import AssistantResearchWorkflow
 from always_on_agents.workflows.workspace import WorkspacePoolWorkflow
 
-from .conftest import assert_replays, eventually, running_workers
+from .conftest import assert_replays, completed_turn, eventually, running_workers
 from .fake_model import FakeModel, _text
 
 
@@ -26,22 +25,26 @@ def research_task(settings, store):
         "question": "Which vendor covers Saturday?",
         "parent_id": "assistant-alice",
         "event_id": "ask",
+        "enabled": True,
         "pool_workflow_id": settings.pool_workflow_id,
     }
-    inbox.configure(store, "alice", True, "UTC", "08:00")
-    inbox.receive(store, "alice", "quote", "mail", "Maya", "Juniper now includes Saturdays.")
-    inbox.finish(store, "alice", "quote", validate_plan({"reply": "Received."}))
-    inbox.receive(store, "alice", "ask", "user", "Alice", request["question"])
-    inbox.receive(store, "alice", "later", "mail", "Maya", "This arrived after the question.")
-    inbox.receive(store, "bob", "ask", "user", "Bob", "A different user's information.")
+
+    def completed(user, seq, key, source, sender, text):
+        event = completed_turn(seq, id=key, source=source, sender=sender, text=text)
+        transcript.record(store, user, event, {})
+
+    completed("alice", 1, "quote", "mail", "Maya", "Juniper now includes Saturdays.")
+    completed("alice", 2, "ask", "user", "Alice", request["question"])
+    completed("alice", 3, "later", "mail", "Maya", "This arrived after the question.")
+    completed("bob", 1, "ask", "user", "Bob", "A different user's information.")
     return request
 
 
 def test_research_history_is_visible_while_the_reply_waits(store):
-    task_id = inbox.task_key("alice", "request")
+    task_id = transcript.task_key("alice", "request")
     key = f"research:{task_id}"
-    inbox.receive(store, "alice", key, "research", "Research", "A completed comparison")
-    event = inbox.view(store, "alice")["timeline"][0]
+    queued = [{"seq": 1, "id": key, "source": "research", "sender": "Research", "text": "A completed comparison"}]
+    event = transcript.view(store, "alice", {"enabled": True}, queued)["timeline"][0]
     assert event["status"] == "queued"
     assert event["research_workflow_id"] == f"assistant-research-{task_id}"
 
@@ -59,9 +62,9 @@ async def test_research_freezes_evidence_and_retries_only_the_failed_step(
         attempts.append(event)
         events.setdefault(event["event_id"], event)
         if len(attempts) == 1:
-            raise ConnectionError("inbox committed, acknowledgement lost")
+            raise ConnectionError("Signal accepted, acknowledgement lost")
 
-    monkeypatch.setattr(assistant, "submit_event", deliver)
+    monkeypatch.setattr(assistant, "signal_event", deliver)
     store.set_fault("snapshot_workspace", 1)
 
     class Reviewer(FakeModel):
@@ -118,7 +121,7 @@ async def test_terminal_failure_returns_a_notice_without_leaking_errors(
     async def deliver(client, settings, user_id, **event):
         events.append(event)
 
-    monkeypatch.setattr(assistant, "submit_event", deliver)
+    monkeypatch.setattr(assistant, "signal_event", deliver)
     async with running_workers(client, settings, Unavailable()):
         job = await client.start_workflow(
             AssistantResearchWorkflow.run,
@@ -145,18 +148,18 @@ async def test_assistant_handles_another_request_while_the_helper_is_busy(client
             return await super().complete(request)
 
     user = "helper-handoff"
-    inbox.configure(store, user, True, "UTC", "08:00")
-    task_id = inbox.task_key(user, "question")
+    task_id = transcript.task_key(user, "question")
     result_id = f"research:{task_id}"
 
     async def send(key, message):
         await assistant.submit_event(client, settings, user, event_id=key, source="user", sender="Owner", text=message)
 
     async def completed(key):
-        view = await asyncio.to_thread(assistant.assistant_view, settings, user)
+        view = await assistant.assistant_view(client, settings, user)
         return next((row for row in view["timeline"] if row["id"] == key and row["status"] == "done"), None)
 
     async with running_workers(client, settings, SlowResearch()):
+        await assistant.configure(client, settings, user, True, "UTC", "08:00")
         await send("question", "Research the vendor decision in the background.")
         try:
             await asyncio.wait_for(drafting.wait(), 15)

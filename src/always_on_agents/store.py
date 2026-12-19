@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from .domain import TurnOutcome
-from .inbox import SCHEMA as INBOX_SCHEMA
+from .transcript import SCHEMA as TRANSCRIPT_SCHEMA
 
 # Fault points used by the provider adapters and the recovery drills.
 FAULT_POINTS = (
@@ -149,7 +149,7 @@ class AppStore:
         self.db_path = self.data_dir / "agent.db"
         with self._conn() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA + INBOX_SCHEMA)
+            conn.executescript(SCHEMA + TRANSCRIPT_SCHEMA)
 
     # -- plumbing -----------------------------------------------------------
 
@@ -181,15 +181,6 @@ class AppStore:
             conn.execute(
                 "INSERT INTO ops (op, key, attempt, detail, at) VALUES (?, ?, ?, ?, ?)",
                 (op, key, attempt, detail, now_iso()),
-            )
-
-    def model_unavailable(self, key: str, attempt: int) -> bool:
-        with self._conn() as conn:
-            return (
-                conn.execute(
-                    "SELECT 1 FROM ops WHERE op='model_unavailable' AND key=? AND attempt=?", (key, attempt)
-                ).fetchone()
-                is not None
             )
 
     def ops(

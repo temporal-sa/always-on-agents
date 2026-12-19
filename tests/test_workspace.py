@@ -37,7 +37,7 @@ async def test_save_then_release_then_restore(client, settings, store, workers):
     await app.open_workspace(client, settings, "ws1", idle_timeout=timedelta(seconds=2))
     lease = client.get_workflow_handle_for(WorkspaceLeaseWorkflow.run, lease_workflow_id("ws1"))
     await eventually(lambda: _stage(lease, "active"))
-    await app.write_workspace_file(client, store, "ws1", "notes.md", "draft v1")
+    await app.write_workspace_file(client, "ws1", "notes.md", "draft v1")
 
     first = await lease.result()  # goes idle, saves, then releases
     assert first.files_saved == 1 and first.restored_from is None
@@ -91,14 +91,14 @@ async def test_save_waits_for_an_accepted_edit(client, settings, store, workers,
     await app.open_workspace(client, settings, workspace, idle_timeout=timedelta(seconds=1))
     lease = client.get_workflow_handle_for(WorkspaceLeaseWorkflow.run, lease_workflow_id(workspace))
     await eventually(lambda: _stage(lease, "active"))
-    write = asyncio.create_task(app.write_workspace_file(client, store, workspace, "notes.md", "accepted edit"))
+    write = asyncio.create_task(app.write_workspace_file(client, workspace, "notes.md", "accepted edit"))
     try:
         assert await asyncio.to_thread(started.wait, 5)
         if finish:
             await lease.signal(WorkspaceLeaseWorkflow.finish)
             await eventually(lambda: _stage(lease, "saving"))
             with pytest.raises(WorkflowUpdateFailedError):
-                await app.write_workspace_file(client, store, workspace, "late.md", "too late")
+                await app.write_workspace_file(client, workspace, "late.md", "too late")
         else:
             await asyncio.sleep(1.2)  # The first idle deadline passes during the write.
             assert await _stage(lease, "active")
@@ -195,7 +195,7 @@ async def test_cancelling_a_lease_saves_acknowledged_edits_before_recycling(clie
     await app.open_workspace(client, settings, "cancel-save", idle_timeout=timedelta(minutes=10))
     lease = client.get_workflow_handle_for(WorkspaceLeaseWorkflow.run, lease_workflow_id("cancel-save"))
     await eventually(lambda: _stage(lease, "active"))
-    await app.write_workspace_file(client, store, "cancel-save", "notes.md", "acknowledged")
+    await app.write_workspace_file(client, "cancel-save", "notes.md", "acknowledged")
     await lease.cancel()
     with pytest.raises(WorkflowFailureError) as err:
         await lease.result()
@@ -219,7 +219,7 @@ async def test_cancelling_a_lease_waits_for_an_inflight_accepted_edit(client, se
     await app.open_workspace(client, settings, "cancel-writing", idle_timeout=timedelta(minutes=10))
     lease = client.get_workflow_handle_for(WorkspaceLeaseWorkflow.run, lease_workflow_id("cancel-writing"))
     await eventually(lambda: _stage(lease, "active"))
-    write = asyncio.create_task(app.write_workspace_file(client, store, "cancel-writing", "notes.md", "accepted"))
+    write = asyncio.create_task(app.write_workspace_file(client, "cancel-writing", "notes.md", "accepted"))
     try:
         assert await asyncio.to_thread(started.wait, 5)
         await lease.cancel()
@@ -251,7 +251,7 @@ async def test_cancel_arriving_during_snapshot_waits_for_save_and_release(
     await app.open_workspace(client, settings, "cancel-saving", idle_timeout=timedelta(minutes=10))
     lease = client.get_workflow_handle_for(WorkspaceLeaseWorkflow.run, lease_workflow_id("cancel-saving"))
     info = await eventually(lambda: _stage(lease, "active"))
-    await app.write_workspace_file(client, store, "cancel-saving", "notes.md", "retain through cancellation")
+    await app.write_workspace_file(client, "cancel-saving", "notes.md", "retain through cancellation")
     await lease.signal(WorkspaceLeaseWorkflow.finish)
     try:
         assert await asyncio.to_thread(started.wait, 5)

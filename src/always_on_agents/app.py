@@ -6,23 +6,25 @@ the duplicate handling that matches the request.
 * A turn, check or summary has one result. Recover it only for the same input.
 * The pool is shared. USE_EXISTING keeps the current pool running.
 * An explicit memory flush returns False when consolidation is already running.
-* A new interaction signals consolidation, starting it if necessary.
+* A feedback Activity saves the interaction and signals consolidation.
 """
 
 from __future__ import annotations
 
-import asyncio
+import uuid
 from datetime import timedelta
 
-from temporalio.client import Client, WorkflowExecutionStatus, WorkflowHandle
-from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
-from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.client import ActivityHandle, Client, WorkflowExecutionStatus, WorkflowHandle
+from temporalio.common import ActivityIDReusePolicy, RetryPolicy, WorkflowIDConflictPolicy, WorkflowIDReusePolicy
+from temporalio.exceptions import ActivityAlreadyStartedError, WorkflowAlreadyStartedError
 
+from .activities.agent import AgentActivities
 from .config import Settings
 from .domain import (
     ApprovalDecision,
     BriefingTurnInput,
     ConsolidationInput,
+    InteractionRecord,
     LeaseInput,
     MessageAccepted,
     PoolConfig,
@@ -36,7 +38,6 @@ from .domain import (
     SessionStatus,
     TurnOutcome,
 )
-from .store import AppStore
 from .workflows.briefing import BriefingTurnWorkflow
 from .workflows.memory import MemoryConsolidationWorkflow, consolidation_workflow_id
 from .workflows.portfolio import PortfolioCheckWorkflow, PortfolioSummaryWorkflow
@@ -120,23 +121,41 @@ async def start_portfolio_summary(client: Client, settings: Settings, user_id: s
 
 async def record_interaction(
     client: Client,
-    store: AppStore,
     settings: Settings,
     user_id: str,
     text: str,
     *,
+    interaction_id: str | None = None,
     batch_size: int = 5,
     max_wait: timedelta = timedelta(hours=1),
-) -> str:
-    """Save the interaction (the application's source of truth), then notify
-    the user's consolidation Workflow, starting it if it is not running.
+) -> ActivityHandle[None]:
+    """Submit feedback even while workers are offline. Reuse the ID on a client retry.
 
-    If the notification fails, the interaction is still unprocessed in the
-    database, and the next batch picks it up.
+    The returned handle confirms acceptance. Its result confirms that the
+    worker saved this source and notified the user's consolidation Workflow.
     """
-    interaction_id = await asyncio.to_thread(store.record_interaction, user_id, text)
-    await notify_consolidation(client, settings, user_id, interaction_id, batch_size=batch_size, max_wait=max_wait)
-    return interaction_id
+    if interaction_id is not None and (not interaction_id.strip() or "/" in interaction_id):
+        raise ValueError("Use a nonempty feedback ID without a slash.")
+    key = f"feedback-{user_id}/{interaction_id or uuid.uuid4().hex}"
+    record = InteractionRecord(
+        user_id, key, text, batch_size=batch_size, max_wait_seconds=int(max_wait.total_seconds())
+    )
+    try:
+        return await client.start_activity(
+            AgentActivities.record_interaction,
+            record,
+            id=key,
+            task_queue=settings.background_queue,
+            start_to_close_timeout=timedelta(minutes=1),
+            id_reuse_policy=ActivityIDReusePolicy.REJECT_DUPLICATE,
+            retry_policy=RetryPolicy(maximum_interval=timedelta(minutes=1)),
+        )
+    except ActivityAlreadyStartedError as err:
+        existing = client.get_activity_handle(key, run_id=err.run_id)
+        prior = await existing.describe(include_input=True)
+        if prior.activity_type == "record_interaction" and await prior.input([InteractionRecord]) == [record]:
+            return existing
+        raise ValueError("This feedback ID already names a different request.") from None
 
 
 async def notify_consolidation(
@@ -221,7 +240,7 @@ async def open_workspace(
     return True
 
 
-async def write_workspace_file(client: Client, store: AppStore, workspace_id: str, name: str, text: str) -> str:
+async def write_workspace_file(client: Client, workspace_id: str, name: str, text: str) -> str:
     """Simulate the agent editing a scratch file in its workspace."""
     handle = client.get_workflow_handle(lease_workflow_id(workspace_id))
     return await handle.execute_update(WorkspaceLeaseWorkflow.write_file, args=[name, text])

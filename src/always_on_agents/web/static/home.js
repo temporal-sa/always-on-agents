@@ -166,13 +166,14 @@ export function HomeView(root) {
   });
   input.value = draft.text || "";
   const send = button("home-send", "Send message", sendMessage, icon("arrow", 20));
+  const sendControls = el("div", { class: "home-controls" }, send);
   const composer = el("div", { class: "home-compose-wrap" }, reviewJump,
     el("div", { class: "home-compose" }, input,
       el("div", { class: "home-between" },
         el("div", { class: "home-controls" },
           button("home-plain", "Sample events", () => sampleDialog(), icon("add", 16), "Sample events"),
           button("home-plain", "Suggestions", () => openDialog("Try a request", suggestionList()), icon("notes", 16), "Suggestions")),
-        send)),
+        sendControls)),
     el("div", { class: "home-compose-note" }, status, el("span", {}, "Email stays in the local outbox.")));
   const side = el("aside", { class: "home-side", "aria-label": "Background work" }, routine, sideTabs, sideBody,
     el("div", { class: "home-side-foot" },
@@ -233,10 +234,14 @@ export function HomeView(root) {
     control.disabled = true;
     dialog.querySelector(".home-error")?.remove();
     try {
-      await api(url + path, { method: "POST", body });
+      const result = await api(url + path, { method: "POST", body });
       if (disposed) return false;
-      refresh().catch(() => toast("Saved. Waiting for the latest activity.", "bad"));
-      return true;
+      if (path === "/events" && result.inserted === null) {
+        toast("Temporal received the message. Waiting for a worker.");
+      } else {
+        refresh().catch(() => toast("Saved. Waiting for the latest activity.", "bad"));
+      }
+      return result;
     } catch (err) {
       if (dialog.open && dialog.contains(control)) {
         dialog.firstChild.append(el("div", { class: "home-error", role: "alert" }, err.message));
@@ -302,6 +307,20 @@ export function HomeView(root) {
       item?.focus({ preventScroll: true });
       item?.scrollIntoView({ block: "center" });
     });
+  }
+
+  function stopButton(eventId) {
+    // Bind Stop to one request, even if a newer turn starts before the click arrives.
+    const stop = button("home-secondary", "Stop this response", async () => {
+      const result = await post("/interrupt", { event_id: eventId }, stop);
+      if (!result) return;
+      stop.disabled = true;
+      stop.textContent = result.stopping ? "Stopping…" : "Too late to stop";
+      toast(result.stopping ? "Stopping this response. You can send a correction now."
+        : "It’s too late to stop that response. Check the result before sending a correction.");
+      input.focus();
+    }, "Stop");
+    return stop;
   }
 
   function conversationItem(event) {
@@ -416,7 +435,7 @@ export function HomeView(root) {
           if (ok) {
             closeDialog();
             setTab("Activity");
-            toast("Event submitted.");
+            if (ok.inserted !== null) toast("Event submitted.");
           }
         },
       }, samples, el("label", {}, "Sender", sender), el("label", {}, "Event text", text), submit));
@@ -525,6 +544,9 @@ export function HomeView(root) {
     if (disposed || seq !== requestNo) return;
     const previous = data;
     data = result;
+    if (data.interruptible_id !== previous?.interruptible_id) {
+      fill(sendControls, data.interruptible_id ? stopButton(data.interruptible_id) : null, send);
+    }
     if (data.enabled !== previous?.enabled || JSON.stringify(data.timeline) !== JSON.stringify(previous?.timeline)) renderConversation(previous);
     if (JSON.stringify(data) === JSON.stringify(previous)) return;
     fill(routine, button("home-routine-button", "Morning briefing", setupDialog, icon("sunrise", 22),
