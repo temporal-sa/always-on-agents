@@ -105,7 +105,7 @@ class Settings:
     # Where the "application database" (SQLite) and fake VM/snapshot files live.
     data_dir: Path = field(default_factory=lambda: Path(".data"))
 
-    # A single default keeps the original setup. Only explicit routes override it.
+    # Runtime key detection lives in from_env. Keep credentials out of Settings.
     model_provider: str = "anthropic"
     claude_model: str = "claude-opus-5-5"
     bedrock_model: str = "anthropic.claude-opus-5-5"
@@ -156,17 +156,31 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> Settings:
+        provider = os.environ.get("AGENT_MODEL_PROVIDER", "").strip().lower()
+        routes = _route_overrides()
+        claude = os.environ.get("AGENT_CLAUDE_MODEL", cls.claude_model)
+        openai = os.environ.get("AGENT_OPENAI_MODEL", cls.openai_model)
+
+        # Never add a provider to an explicitly configured deployment. Without
+        # keys, keep the Claude SDK's existing local sign-in path.
+        if not provider and not routes and os.environ.get("OPENAI_API_KEY", "").strip():
+            if os.environ.get("ANTHROPIC_API_KEY", "").strip():
+                route = ModelRoute(ModelTarget("anthropic", claude), ModelTarget("openai", openai))
+                routes = dict.fromkeys(PURPOSES, route)
+            else:
+                provider = "openai"
+
         return cls(
             interactive_queue=os.environ.get("AGENT_INTERACTIVE_QUEUE", cls.interactive_queue),
             scheduled_queue=os.environ.get("AGENT_SCHEDULED_QUEUE", cls.scheduled_queue),
             background_queue=os.environ.get("AGENT_BACKGROUND_QUEUE", cls.background_queue),
             pool_workflow_id=os.environ.get("AGENT_POOL_WORKFLOW_ID", cls.pool_workflow_id),
             data_dir=Path(os.environ.get("AGENT_DATA_DIR", ".data")),
-            model_provider=os.environ.get("AGENT_MODEL_PROVIDER", cls.model_provider).strip().lower(),
-            claude_model=os.environ.get("AGENT_CLAUDE_MODEL", cls.claude_model),
+            model_provider=provider or cls.model_provider,
+            claude_model=claude,
             bedrock_model=os.environ.get("AGENT_BEDROCK_MODEL", cls.bedrock_model),
-            openai_model=os.environ.get("AGENT_OPENAI_MODEL", cls.openai_model),
+            openai_model=openai,
             ollama_model=os.environ.get("AGENT_OLLAMA_MODEL", cls.ollama_model),
             ollama_url=os.environ.get("AGENT_OLLAMA_URL", cls.ollama_url).rstrip("/"),
-            routes=_route_overrides(),
+            routes=routes,
         )

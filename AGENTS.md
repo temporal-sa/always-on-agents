@@ -1,8 +1,10 @@
 # AGENTS.md
 
 A Temporal reference implementation (Python 3.12, `temporalio` 1.36.1) of a
-personal assistant with portfolio and briefing examples. Claude is the default.
-The worker routes tasks to Claude, Bedrock, OpenAI or local Ollama.
+personal assistant with account, portfolio and briefing examples. With automatic
+selection, one API key selects its provider. Both keys select Claude with an
+OpenAI backup. Explicit provider or task settings disable automatic selection.
+The worker also supports Bedrock and local Ollama.
 [Start here](README.md#what-wakes-a-conversation) for the three layers and
 [see the reference](docs/reference.md#article-to-code) for the separate labs.
 

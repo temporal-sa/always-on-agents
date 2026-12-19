@@ -20,18 +20,21 @@ The test supplies the model responses. If the SDK cannot download the dev server
 
 ## Try the assistant
 
-Install the Temporal CLI. Pick one model provider in a local `.env` next to this README, using [.env.example](.env.example) as a template. Shell variables take precedence.
+Install the Temporal CLI. On a fresh checkout, run this once and enter your [Anthropic](https://platform.claude.com/keys/api-keys) or [OpenAI](https://platform.openai.com/api-keys) API key at the hidden prompts. Press Enter to skip a provider.
 
-| Provider | What to set |
-| --- | --- |
-| Claude (default) | Set `ANTHROPIC_API_KEY` or sign in with `ant auth login`. |
-| OpenAI | Set `AGENT_MODEL_PROVIDER=openai` and `OPENAI_API_KEY`. |
-| Ollama | Start Ollama. Set `AGENT_MODEL_PROVIDER=ollama` and `AGENT_OLLAMA_MODEL` to an installed model from `ollama list` that supports structured output. |
-| Amazon Bedrock | Set `AGENT_MODEL_PROVIDER=bedrock` and [configure AWS credentials](docs/reference.md#model-providers). Add `--extra bedrock` to the launch command. |
+```bash
+bash scripts/run-local.sh --setup
+```
+
+Setup saves the keys in a private, Git-ignored `.env` file and starts the assistant. One key selects that provider for all tasks. **With both keys, Claude runs first.** After a temporary failure, Temporal can retry that step on OpenAI with the same inputs. Both providers can receive data and incur charges. To keep inputs with one provider, supply only that key or set `AGENT_MODEL_PROVIDER`.
+
+If you already have a `.env`, edit it directly. Set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or both. Shell variables take precedence. For later starts, existing environment variables or an `ant auth login` profile, run the launcher without setup.
 
 ```bash
 bash scripts/run-local.sh
 ```
+
+For [Ollama or Amazon Bedrock](docs/reference.md#model-providers), use [.env.example](.env.example) as a template and set the provider in `.env`. Existing provider and task routes keep their behavior.
 
 The [launcher](scripts/run-local.sh) starts a local Temporal server, worker and web app. When you see `worker polling` and `Uvicorn running`, open [the assistant](http://127.0.0.1:8000/) and [Temporal UI](http://127.0.0.1:8233/). You can also [inspect history from the terminal](docs/reference.md#inspect-a-conversation-in-temporal). Press Ctrl-C to stop the processes. The next run reuses the data in `.data/`.
 The launcher always uses a local Temporal server and the `default` namespace. To override the data directory or ports, export `AGENT_DATA_DIR`, `AGENT_WEB_PORT`, `AGENT_TEMPORAL_PORT` or `AGENT_TEMPORAL_UI_PORT` in your shell before launching. For [Temporal Cloud](docs/reference.md#temporal-cloud), run the worker and web app separately.

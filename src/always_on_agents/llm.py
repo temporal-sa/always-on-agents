@@ -93,18 +93,37 @@ async def _installed_models(url: str) -> set[str]:
         raise SystemExit("Could not list local models. Start Ollama and check AGENT_OLLAMA_URL.") from exc
 
 
+def _lookup_error(provider: str, model_id: str, err: Exception) -> SystemExit:
+    """Give a setup hint without exposing the provider's response body."""
+    status = getattr(err, "status_code", None)
+    if status == 401:
+        return SystemExit(f"{provider} rejected the credentials. Check {provider.upper()}_API_KEY.")
+    if status == 403:
+        return SystemExit(f"{provider} denied access to {model_id!r}. Check model and key permissions.")
+    if status == 404:
+        return SystemExit(f"{provider} model {model_id!r} is unavailable. Check the model ID and account access.")
+    if status == 429:
+        return SystemExit(f"{provider} rate limited the model lookup. Try again later.")
+    if status:
+        return SystemExit(f"{provider} could not verify {model_id!r} (HTTP {status}). Check the model ID and retry.")
+    return SystemExit(f"Could not reach {provider}. Check your network and retry.")
+
+
 async def _verify_claude_api(model_id: str) -> str:
     import anthropic
 
     try:
-        model = await anthropic.AsyncAnthropic(max_retries=0).models.retrieve(model_id)
-    except (TypeError, anthropic.AuthenticationError, anthropic.PermissionDeniedError) as err:
+        async with anthropic.AsyncAnthropic(max_retries=0, timeout=10) as client:
+            model = await client.models.retrieve(model_id)
+    except anthropic.APIError as err:
+        raise _lookup_error("Anthropic", model_id, err) from None
+    except (TypeError, anthropic.AnthropicError):
         raise SystemExit(
-            "No working Claude credentials. Set ANTHROPIC_API_KEY in .env (see .env.example) "
-            "or run `ant auth login`, then start the worker again."
-        ) from err
-    except anthropic.NotFoundError as err:
-        raise SystemExit(f"Model {model_id!r} is not available to these credentials.") from err
+            "For Claude, set ANTHROPIC_API_KEY in .env or run `ant auth login`. "
+            "For OpenAI alone, set OPENAI_API_KEY and remove any explicit Claude routes."
+        ) from None
+    if getattr(model, "lifecycle", None) == "retired":
+        raise SystemExit(f"Anthropic retired {model_id!r}. Choose an active Claude model.")
     return model.display_name
 
 
@@ -129,15 +148,12 @@ async def _verify_openai(model_id: str) -> str:
     import openai
 
     try:
-        client = openai.AsyncOpenAI(max_retries=0)
-    except openai.OpenAIError as err:  # raised when no API key is configured
-        raise SystemExit("No OpenAI API key. Set OPENAI_API_KEY in .env (see .env.example).") from err
-    try:
-        model = await client.models.retrieve(model_id)
-    except (openai.AuthenticationError, openai.PermissionDeniedError) as err:
-        raise SystemExit("OpenAI rejected these credentials. Check OPENAI_API_KEY in .env.") from err
-    except openai.NotFoundError as err:
-        raise SystemExit(f"Model {model_id!r} is not available to these OpenAI credentials.") from err
+        async with openai.AsyncOpenAI(max_retries=0, timeout=10) as client:
+            model = await client.models.retrieve(model_id)
+    except openai.APIError as err:
+        raise _lookup_error("OpenAI", model_id, err) from None
+    except openai.OpenAIError:
+        raise SystemExit("Set OPENAI_API_KEY in .env (see .env.example).") from None
     return f"{model.id} on OpenAI"
 
 
@@ -158,25 +174,27 @@ def retry_delay(value: str | None) -> timedelta | None:
 def api_error(sdk: Any, err: Exception, service: str) -> ApplicationError:
     """Classify an SDK error for Temporal: retry what can succeed later, fail the rest.
 
-    The Anthropic and OpenAI SDKs share one exception hierarchy, so this serves
-    both; ``sdk`` is the ``anthropic`` or ``openai`` module.
+    SDK errors can echo credentials or user data. Temporal serializes the
+    exception chain, so callers also suppress the original error with ``from None``.
     """
     name = type(err).__name__
     if isinstance(err, (sdk.AuthenticationError, sdk.PermissionDeniedError, sdk.NotFoundError, sdk.BadRequestError)):
-        return ApplicationError(f"{service} rejected the request: {err}", type=name, non_retryable=True)
+        return ApplicationError(
+            f"{service} rejected the request (HTTP {err.status_code}).", type=name, non_retryable=True
+        )
     if isinstance(err, sdk.RateLimitError):
         if getattr(err, "code", None) == "insufficient_quota":
             # OpenAI's out-of-credit error is a 429 too, but waiting won't fix it.
-            return ApplicationError(f"{service} quota exhausted: {err}", type="InsufficientQuota", non_retryable=True)
+            return ApplicationError(f"{service} quota exhausted.", type="InsufficientQuota", non_retryable=True)
         delay = retry_delay(err.response.headers.get("retry-after"))
-        return ApplicationError(f"Rate limited: {err}", type="RateLimitError", next_retry_delay=delay)
+        return ApplicationError(f"{service} rate limited the request.", type="RateLimitError", next_retry_delay=delay)
     if isinstance(err, sdk.APIStatusError):
         retryable = err.status_code >= 500 or err.status_code in (408, 409)
         return ApplicationError(
-            f"{service} error {err.status_code}: {err}", type="APIStatusError", non_retryable=not retryable
+            f"{service} returned HTTP {err.status_code}.", type="APIStatusError", non_retryable=not retryable
         )
     # Connection errors and timeouts: the next attempt may well get through.
-    return ApplicationError(f"Could not reach the {service}: {err}", type=name)
+    return ApplicationError(f"Could not reach the {service}.", type=name)
 
 
 # ---------------------------------------------------------------------------
@@ -236,7 +254,7 @@ class ClaudeModel:
         try:
             response = await self._client.beta.messages.create(**kwargs)
         except a.APIError as err:
-            raise api_error(a, err, "Claude API") from err
+            raise api_error(a, err, "Claude API") from None
         return ModelResponse(
             stop_reason=response.stop_reason or "end_turn",
             content=[block.to_dict() for block in response.content],

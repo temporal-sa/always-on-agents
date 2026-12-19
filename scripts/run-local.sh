@@ -7,8 +7,28 @@ umask 077
 for tool in uv temporal; do
   command -v "$tool" >/dev/null || { echo "Install $tool first. See README.md." >&2; exit 1; }
 done
-if [[ $# -ne 0 && ( $# -ne 2 || $1 != --extra || ${2:-} != bedrock ) ]]; then
-  echo "Usage: bash scripts/run-local.sh [--extra bedrock]" >&2
+if [[ $# -eq 1 && $1 == --setup ]]; then
+  # Use shell builtins so key text never appears in a process argument.
+  set +x
+  if [[ -e .env || -L .env ]]; then
+    echo "A .env file already exists. Edit your keys there and run bash scripts/run-local.sh." >&2
+    exit 1
+  fi
+  echo "Enter one or both keys. Input is hidden and saved in a private .env file."
+  echo "With both keys, a temporary Claude failure can send the same inputs to OpenAI."
+  IFS= read -rs -p "Anthropic API key (Enter to skip) " claude_key
+  printf '\n'
+  IFS= read -rs -p "OpenAI API key (Enter to skip) " openai_key
+  printf '\n'
+  if [[ -z "${claude_key//[[:space:]]/}${openai_key//[[:space:]]/}" ]]; then
+    echo "No keys entered. No file was created." >&2
+    exit 1
+  fi
+  (set -C; printf 'ANTHROPIC_API_KEY=%s\nOPENAI_API_KEY=%s\n' "$claude_key" "$openai_key" > .env)
+  unset claude_key openai_key
+  shift
+elif [[ $# -ne 0 && ( $# -ne 2 || $1 != --extra || ${2:-} != bedrock ) ]]; then
+  echo "Usage: bash scripts/run-local.sh [--setup | --extra bedrock]" >&2
   exit 2
 fi
 export UV_PROJECT_ENVIRONMENT=.venv

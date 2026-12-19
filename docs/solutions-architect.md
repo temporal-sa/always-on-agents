@@ -15,7 +15,7 @@ The [handoff test](../tests/test_sa_handoff.py) stops the workers. Temporal acce
 
 ## Try it in the browser
 
-Follow [the local model and launcher instructions](../README.md#try-the-assistant), then open [Accounts](http://127.0.0.1:8000/#accounts) on the default port. The assistant, labs and optional personal Slack bot remain available. Accounts uses synthetic records and a private local outbox. The viewer picker simulates identity. Keep the server on localhost.
+Follow [the model and launcher instructions](../README.md#try-the-assistant), then open [Accounts](http://127.0.0.1:8000/#accounts) on the default port. One Anthropic or OpenAI key covers both questions and prototype drafts. With both keys and automatic routing, a failed Claude step can send the same evidence to OpenAI on retry. Accounts uses synthetic records and a private local outbox. The viewer picker simulates identity. Keep the server on localhost.
 
 1. Start as **Casey**. Compare the two workloads under **Today**. On the support brief, follow Lee's action to the original statement. In **Sources**, switch to Jordan to see the difference in file access. Switch back to Casey to review the draft.
 2. Ask “What has the customer committed to? What should we test next?” Check the model's answer against the recorded status and sources. Use **Add meeting notes** and enter “Lee will bring retry counts on Thursday. Ren will check the traffic sample.” Check the proposals against the recorded commitments. The model can miss an action or overstate a preference. Only a verified milestone changes adoption.

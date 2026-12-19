@@ -206,8 +206,20 @@ records email delivery locally. Only the [optional Slack bridge](slack.md) posts
 
 ### Model providers
 
-`AGENT_MODEL_PROVIDER` picks the default provider. Set it in `.env` and
-restart the worker and the web server.
+On a fresh checkout, `bash scripts/run-local.sh --setup` prompts for keys without
+echoing them, creates an owner-only `.env` file and starts the app. It refuses to
+overwrite an existing file. You can also supply the keys through the environment.
+
+With only `OPENAI_API_KEY`, all six tasks use OpenAI. With only
+`ANTHROPIC_API_KEY`, they use Claude. With both keys, every task starts on
+Claude and can retry a temporary failure on OpenAI. The retry can include the
+same conversation, files and tool results. With neither key, the worker tries
+the Claude SDK's existing sign-in.
+
+Setting `AGENT_MODEL_PROVIDER` or any `AGENT_ROUTE_*` turns off automatic
+selection. Each task then uses its configured route or the explicit default,
+which is Claude when omitted. This lets you restrict a provider to a single
+task. Restart the worker and web server together after changing settings.
 
 | Provider | Credentials | Model setting (default) |
 |---|---|---|
@@ -271,8 +283,8 @@ same data format.
 | Setting | Calls it controls |
 | --- | --- |
 | `AGENT_ROUTE_PERSONAL` | Built-in assistant turns, including incoming events, reminders, the morning brief and presentation of the research result |
-| `AGENT_ROUTE_RESEARCH` | The helper’s draft and verification, plus research summaries in the original examples |
-| `AGENT_ROUTE_SESSION` | The interactive Session example |
+| `AGENT_ROUTE_RESEARCH` | The helper’s draft and verification, SA prototype drafts and research summaries in the original examples |
+| `AGENT_ROUTE_SESSION` | Account questions, meeting notes and the interactive Session example |
 | `AGENT_ROUTE_BRIEFING` | The separate Briefings example |
 | `AGENT_ROUTE_MEMORY` | Memory consolidation |
 | `AGENT_ROUTE_PORTFOLIO` | Analysis of the portfolio evidence |
@@ -281,7 +293,7 @@ Leave a setting out to keep the default. Specify `provider/model` to override it
 An optional second `provider/model` after a comma names the backup. For instance,
 `AGENT_ROUTE_RESEARCH=ollama/gemma4:26b,ollama/gemma4:e2b` keeps research on
 the local server and uses the smaller model if the larger one becomes unavailable.
-To use a hosted model just for research, set `AGENT_ROUTE_RESEARCH=openai/gpt-6.2-sol`
+To keep other work local, set `AGENT_MODEL_PROVIDER=ollama`. For hosted research, set `AGENT_ROUTE_RESEARCH=openai/gpt-6.2-sol`
 and configure its credentials. **Each selected provider can receive the inputs for
 that step**, including source documents and recent messages. Check both destinations
 before enabling a backup. A chat message cannot change the routing table.

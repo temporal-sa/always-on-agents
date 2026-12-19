@@ -18,8 +18,8 @@ const labels = {
 };
 const permissions = { ask: "Ask first", allow: "Always allow", block: "Always block" };
 const purposes = {
-  personal: "Personal assistant", session: "Session lab", briefing: "Briefings",
-  research: "Research", memory: "Memory", portfolio: "Portfolio",
+  personal: "Personal assistant", session: "Accounts & Session", briefing: "Briefings",
+  research: "Research & prototypes", memory: "Memory", portfolio: "Portfolio",
 };
 
 const paths = {
@@ -115,7 +115,7 @@ export function HomeView(root) {
     const config = state.config;
     const routes = config?.model_routes;
     openDialog("Models",
-      muted("The web app uses these settings for each task. A fallback can take over on the next retry after a temporary provider failure."),
+      muted("The worker uses these routes for each task. After a temporary failure, the fallback can receive the same inputs on the next retry."),
       config?.model_provider && config.model && el("div", { class: "home-model-default" },
         icon("models", 18), el("strong", {}, "Default"), modelName({ provider: config.model_provider, model: config.model })),
       routes?.length ? el("dl", { class: "home-models" }, routes.map((route) =>

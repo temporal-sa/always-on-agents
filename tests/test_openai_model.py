@@ -9,20 +9,27 @@ two-step agent turn through the adapter, which is where a translation mistake
 from __future__ import annotations
 
 import json
+from unittest.mock import Mock
 
 import httpx2
 import openai
 import pytest
+from temporalio.api.failure.v1 import Failure
+from temporalio.converter import DataConverter
 from temporalio.exceptions import ApplicationError
 
+from always_on_agents.activities.sa import NOTES_SCHEMA
+from always_on_agents.agent.personal import PLAN_SCHEMA
+from always_on_agents.agent.portfolio import PORTFOLIO_OUTPUT_SCHEMA
 from always_on_agents.agent.prompts import BRIEFING_TOOLS, MEMORY_OUTPUT_SCHEMA
 from always_on_agents.agent.runtime import AgentRuntime
 from always_on_agents.agent.tools import ToolExecutor
 from always_on_agents.domain import ModelRequest
-from always_on_agents.llm import OPENAI_REASONING
+from always_on_agents.llm import OPENAI_REASONING, _verify_openai
 from always_on_agents.llm_openai import OpenAIModel
 from always_on_agents.store import AppStore
 
+TEST_KEY = "sentinel-openai-key"
 REASONING_ITEM = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc-abc"}
 
 
@@ -53,13 +60,49 @@ def _call(call_id: str, name: str, arguments: str = "{}") -> dict:
     return {"type": "function_call", "id": f"fc_{call_id}", "call_id": call_id, "name": name, "arguments": arguments}
 
 
-def _model(handler) -> OpenAIModel:
-    client = openai.AsyncOpenAI(
-        api_key="test-key",
+def _client(handler) -> openai.AsyncOpenAI:
+    return openai.AsyncOpenAI(
+        api_key=TEST_KEY,
         max_retries=0,
         http_client=openai.DefaultAsyncHttpx2Client(transport=httpx2.MockTransport(handler)),
     )
-    return OpenAIModel("gpt-6.2-sol", client=client)
+
+
+def _model(handler) -> OpenAIModel:
+    return OpenAIModel("gpt-6.2-sol", client=_client(handler))
+
+
+async def test_missing_openai_credential_shows_key_name(monkeypatch):
+    monkeypatch.setattr(openai, "AsyncOpenAI", Mock(side_effect=openai.OpenAIError("No credentials")))
+    with pytest.raises(SystemExit, match="OPENAI_API_KEY"):
+        await _verify_openai("gpt-example")
+
+
+async def test_startup_checks_openai_availability_without_inference(monkeypatch):
+    def handler(request):
+        assert request.method == "GET" and request.url.path.endswith("/models/gpt-example")
+        return httpx2.Response(200, json={"id": "gpt-example", "object": "model", "created": 0, "owned_by": "test"})
+
+    client = _client(handler)
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: client)
+    assert await _verify_openai("gpt-example") == "gpt-example on OpenAI"
+
+
+@pytest.mark.parametrize(
+    "status, hint", [(401, "OPENAI_API_KEY"), (429, "rate limited"), (503, "503"), (None, "network")]
+)
+async def test_openai_setup_errors_are_actionable_and_private(monkeypatch, status, hint):
+    def handler(request):
+        if status is None:
+            raise httpx2.ConnectError(TEST_KEY, request=request)
+        return httpx2.Response(status, json={"error": {"message": TEST_KEY}})
+
+    client = _client(handler)
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: client)
+    with pytest.raises(SystemExit, match=hint) as error:
+        await _verify_openai("gpt-example")
+    assert TEST_KEY not in str(error.value)
+    assert error.value.__suppress_context__ and error.value.__cause__ is None
 
 
 def _recording(replies: list[dict]):
@@ -138,20 +181,29 @@ async def test_response_becomes_claude_style_blocks():
     assert (response.model, response.input_tokens, response.output_tokens) == ("gpt-6.2-sol", 120, 40)
 
 
-async def test_structured_output_schema_is_sent_strict():
+@pytest.mark.parametrize(
+    "purpose, schema",
+    [
+        ("personal", PLAN_SCHEMA),
+        ("session", NOTES_SCHEMA),
+        ("portfolio", PORTFOLIO_OUTPUT_SCHEMA),
+        ("memory", MEMORY_OUTPUT_SCHEMA),
+    ],
+)
+async def test_structured_output_schema_is_sent_strict(purpose, schema):
     bodies, handler = _recording([_response([_text('{"notes": []}')])])
     await _model(handler).complete(
         ModelRequest(
-            purpose="memory",
+            purpose=purpose,
             system="s",
             messages=[{"role": "user", "content": "{}"}],
-            output_schema=MEMORY_OUTPUT_SCHEMA,
+            output_schema=schema,
         )
     )
     assert bodies[0]["text"]["format"] == {
         "type": "json_schema",
         "name": "output",
-        "schema": MEMORY_OUTPUT_SCHEMA,
+        "schema": schema,
         "strict": True,
     }
 
@@ -195,7 +247,7 @@ async def test_errors_are_classified_for_temporal_retries(status, code, retryabl
         return httpx2.Response(
             status,
             headers={"retry-after": "7"},
-            json={"error": {"message": "boom", "type": "x", "code": code, "param": None}},
+            json={"error": {"message": f"Rejected {TEST_KEY}", "type": "x", "code": code, "param": None}},
         )
 
     with pytest.raises(ApplicationError) as err:
@@ -203,6 +255,10 @@ async def test_errors_are_classified_for_temporal_retries(status, code, retryabl
             ModelRequest(purpose="briefing", system="s", messages=[{"role": "user", "content": "hi"}])
         )
     assert err.value.non_retryable is (not retryable)
+    failure = Failure()
+    await DataConverter.default.encode_failure(err.value, failure)
+    assert TEST_KEY.encode() not in failure.SerializeToString()
+    assert not failure.HasField("cause")
     if retryable and status == 429:
         assert err.value.next_retry_delay is not None and err.value.next_retry_delay.total_seconds() == 7
 

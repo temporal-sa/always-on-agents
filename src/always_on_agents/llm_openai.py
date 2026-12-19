@@ -51,7 +51,7 @@ class OpenAIModel:
         try:
             response = await self._client.responses.create(**kwargs)
         except self._openai.APIError as err:
-            raise api_error(self._openai, err, "OpenAI API") from err
+            raise api_error(self._openai, err, "OpenAI API") from None
         return from_response(response)
 
 
