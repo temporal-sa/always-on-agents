@@ -1,0 +1,196 @@
+{
+  "account": {
+    "id": "account-fernbridge",
+    "name": "Fernbridge",
+    "source": "salesforce/account-fernbridge",
+    "signed": true,
+    "assigned_sa": "jordan",
+    "ae": "taylor",
+    "workloads": [
+      {
+        "id": "orders",
+        "name": "Order recovery",
+        "state": "live",
+        "evidence": "opine/orders/production-review"
+      },
+      {
+        "id": "support",
+        "name": "Always-on support agent",
+        "state": "evaluating",
+        "evidence": "opine/support/plan-1"
+      }
+    ]
+  },
+  "people": [
+    {
+      "id": "jordan",
+      "role": "assigned_sa",
+      "internal": true
+    },
+    {
+      "id": "casey",
+      "role": "covering_sa",
+      "internal": true
+    },
+    {
+      "id": "lee",
+      "role": "technical_owner",
+      "internal": true
+    },
+    {
+      "id": "taylor",
+      "role": "account_executive",
+      "internal": true
+    },
+    {
+      "id": "ren",
+      "role": "customer_engineer",
+      "internal": false
+    }
+  ],
+  "authorized_sa_readers": [
+    "jordan",
+    "casey"
+  ],
+  "source_files": [
+    {
+      "id": "architecture",
+      "name": "Current agent loop",
+      "readers": [
+        "jordan",
+        "casey",
+        "lee"
+      ],
+      "content": "The framework runs a loop of model and tool calls. A failed turn can repeat expensive retrieval. The team wants to keep the loop intact if possible.",
+      "shareable": true,
+      "workload_id": "support"
+    },
+    {
+      "id": "restricted",
+      "name": "RESTRICTED_FIXTURE_TITLE",
+      "content": "RESTRICTED_FIXTURE_BODY",
+      "readers": [
+        "jordan"
+      ],
+      "workload_id": "support"
+    }
+  ],
+  "plans": {
+    "support": {
+      "source": "opine/support/plan-1",
+      "summary": "Keep the current framework and understand recovery cost. Compare a whole-turn Activity with separately recorded calls.",
+      "experiment": "reuse",
+      "recommendation": "Start with a turn-level Activity and test repetition of expensive work. This keeps the existing loop intact and limits the initial integration to one call. Record retrieval separately if repeating it costs more than coordinating another step.",
+      "question": "Which tool calls would be painful to repeat? Can we measure request volume, retry frequency and model usage together?",
+      "customer": "ren"
+    },
+    "orders": {
+      "source": "opine/orders/production-review",
+      "summary": "Order recovery is live on Temporal Cloud. No new rollout decision has been recorded.",
+      "recommendation": "Review the production workload separately from the support evaluation.",
+      "question": "What has changed in order recovery since the last production review?"
+    }
+  },
+  "events": [
+    {
+      "source": "calendar",
+      "kind": "calendar",
+      "id": "review",
+      "revision": 1,
+      "at": "2027-01-11T15:00:00-08:00",
+      "starts_at": "2027-01-15T14:00:00-08:00"
+    },
+    {
+      "at": "2027-01-11T16:00:00-08:00",
+      "kind": "meeting",
+      "source": "opine",
+      "id": "discovery-1",
+      "revision": 1,
+      "statements": [
+        {
+          "speaker": "ren",
+          "text": "We want to keep our agent framework. I will send you a sample trace by ten tomorrow morning."
+        },
+        {
+          "speaker": "lee",
+          "text": "I will compare retry behavior by noon tomorrow."
+        },
+        {
+          "speaker": "jordan",
+          "text": "Start with one Activity per turn. We can separate the steps that are expensive to repeat."
+        }
+      ],
+      "actions": [
+        {
+          "id": "provide_trace",
+          "action": "provide_trace",
+          "owner": "ren",
+          "due_at": "2027-01-12T10:00:00-08:00"
+        },
+        {
+          "id": "compare_retries",
+          "action": "compare_retries",
+          "owner": "lee",
+          "due_at": "2027-01-12T12:00:00-08:00"
+        }
+      ],
+      "questions": [
+        {
+          "id": "cost",
+          "question": "What would a failed turn cost under the current agent framework?",
+          "owner": "lee"
+        }
+      ],
+      "comparison": true
+    },
+    {
+      "at": "2027-01-12T09:15:00-08:00",
+      "kind": "coverage",
+      "source": "team_roster",
+      "id": "coverage-1",
+      "revision": 1,
+      "covering_sa": "casey",
+      "until": "2027-01-13T09:00:00-08:00"
+    },
+    {
+      "at": "2027-01-12T09:30:00-08:00",
+      "kind": "mail",
+      "source": "mail",
+      "id": "trace-1",
+      "revision": 1,
+      "sender": "ren",
+      "text": "Here is the agreed sample trace.",
+      "attachment": "synthetic-trace",
+      "verified_received": true,
+      "fulfills": "provide_trace"
+    },
+    {
+      "at": "2027-01-12T09:40:00-08:00",
+      "kind": "calendar",
+      "source": "calendar",
+      "id": "review",
+      "revision": 2,
+      "starts_at": "2027-01-12T14:00:00-08:00"
+    },
+    {
+      "at": "2027-01-12T09:45:00-08:00",
+      "kind": "mail",
+      "source": "mail",
+      "id": "commercial-1",
+      "revision": 1,
+      "sender": "ren",
+      "text": "Could the AE explain how another workload would affect our current agreement?",
+      "commercial": true
+    }
+  ],
+  "standing_rules": {
+    "jordan": {
+      "task_reminder": true,
+      "ae_request": true
+    },
+    "casey": {
+      "task_reminder": true,
+      "ae_request": true
+    }
+  }
+}

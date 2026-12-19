@@ -1,6 +1,7 @@
 // Each view registers cleanup for its own streams, timers and listeners.
 // Keep the original #assistant deep link for the Session lab.
 import { HomeView } from "./home.js";
+import { AccountsView } from "./sa.js";
 import { SessionView } from "./session.js";
 import { PortfolioView, BriefingsView, MemoryView } from "./reports.js";
 import { WorkspaceView, OperationsView } from "./operations.js";
@@ -8,6 +9,7 @@ import { SAFE_ID, providers, state, $, fill, el, api, toast, badge } from "./ui.
 
 const VIEWS = {
   home: HomeView,
+  accounts: AccountsView,
   assistant: SessionView,
   portfolio: PortfolioView,
   briefings: BriefingsView,
@@ -21,7 +23,9 @@ function route() {
   state.refreshErrors.clear();
   const name = Object.hasOwn(VIEWS, location.hash.slice(1)) ? location.hash.slice(1) : "home";
   document.body.classList.toggle("at-home", name === "home");
-  document.title = name === "home" ? "Always-on Assistant" : "Examples · Always-on Assistant";
+  document.body.classList.toggle("at-accounts", name === "accounts");
+  const title = { home: "Always-on Assistant", accounts: "Accounts · Always-on Assistant" };
+  document.title = title[name] || "Examples · Always-on Assistant";
   document.querySelectorAll(".nav a").forEach((a) => {
     const current = a.dataset.view === name;
     a.classList.toggle("active", current);

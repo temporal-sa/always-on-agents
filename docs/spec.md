@@ -6,6 +6,8 @@ The user has one ongoing conversation. The assistant follows goals the user give
 
 A local walkthrough uses realistic sample events and a real model. A separate, repeatable test uses a model double and a local Temporal server. Optional Slack support connects the same assistant to an owner's DMs and explicitly selected channels. Channel messages supply context. Only the owner can give instructions or grant permission.
 
+The [Solutions Architect example](solutions-architect.md) uses the same three layers for a signed customer's workloads. Each workload has a stable Workflow ID so a coverage change preserves its deadlines. A new SA brings their own permissions. The example separates evidence of a meeting action, a decision to build and a production deployment.
+
 ## First experience
 
 Connect the sample apps. A vendor decision is due and a teammate supplies a missing detail. Submit the revised quote, the calendar change and a routine chat update, then close the page. The assistant should connect those facts, identify the decision, prepare a draft, and leave a routine update in Activity. Ask it to keep the decision on track. It can set a follow-up, investigate in the background and keep chatting while the helper works. Change the timing, pause the goal, or ask it to change who it may email. A new rule takes effect only after the user confirms its exact scope.

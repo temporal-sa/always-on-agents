@@ -40,6 +40,7 @@ FAULT_POINTS = (
     "deliver",
     "after_delivery",
     "after_assistant_commit",
+    "after_sa_delivery",
     "publish_memory",
     "provision_vm",
     "snapshot_workspace",

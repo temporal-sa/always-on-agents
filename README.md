@@ -4,6 +4,8 @@ Give an existing agent a durable inbox. Each owner has one Temporal Workflow tha
 
 [Run a recovery test](#quickstart) · [Try the assistant](#try-the-assistant) · [Read the architecture](#what-wakes-a-conversation) · [Bring your agent](docs/use-a-pattern.md) · [Route models](#route-models-by-task) · [Connect Slack](docs/slack.md)
 
+**What happens when a teammate takes over?** In [the Solutions Architect example](docs/solutions-architect.md), an evaluation stays with the customer workload through an SA handoff. Try a missed deadline, inspect a private follow-up and measure which tool calls repeat after a failure.
+
 ## Quickstart
 
 From the repository root, use Python 3.12 or later and [uv](https://docs.astral.sh/uv/). Run this check without a model key.

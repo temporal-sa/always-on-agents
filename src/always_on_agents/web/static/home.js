@@ -42,6 +42,7 @@ const paths = {
   check: "M4 12l5 5 11-11",
   slack: "M9 3 6 21 M18 3l-3 18 M3 9h18 M3 15h18",
   tray: "M2 13 6 4h12l4 9v7H2z M2 13h6l2 3h4l2-3h6",
+  accounts: "M3 21h18M5 21V4h9v17M14 9h5v12M8 8h3M8 12h3M8 16h3",
 };
 
 function icon(name, size = 18) {
@@ -148,6 +149,7 @@ export function HomeView(root) {
       el("span", {}, "Always-on", el("span", { class: "home-brand-extra" }, " Assistant"))),
     el("div", { class: "home-controls" },
       detailsToggle,
+      el("a", { href: "#accounts", class: "home-plain home-accounts" }, icon("accounts", 17), "Accounts"),
       button("home-plain home-model-button", "Models", models, icon("models", 17), "Models"),
       button("home-plain", "Examples", examples, icon("grid", 16), el("span", { class: "home-wide" }, "Examples")),
       button("home-profile", "Demo user " + user, profile,

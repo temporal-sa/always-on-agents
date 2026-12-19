@@ -92,44 +92,10 @@ class AssistantResearchActivities:
     @activity.defn
     async def archive_research(self, request: dict, evidence: dict, answer: str) -> str:
         """A retry can rejoin an open lease or recognize an already saved snapshot."""
-        from ..app import ensure_pool, open_workspace
-        from ..workflows.workspace import WorkspaceLeaseWorkflow, lease_workflow_id
-
         settings = replace(self.settings, pool_workflow_id=request["pool_workflow_id"])
         workspace = f"research-{request['task_id'][:32]}"
         files = {"sources.json": json.dumps(evidence, indent=2), "answer.md": answer}
-        async with heartbeating(lambda: workspace):
-            if saved := await asyncio.to_thread(self._saved_snapshot, workspace, files):
-                return saved
-            await ensure_pool(self.client, settings)
-            await open_workspace(self.client, settings, workspace, idle_timeout=timedelta(minutes=2))
-            lease_id = lease_workflow_id(workspace)
-            run_id = (await self.client.get_workflow_handle(lease_id).describe()).run_id
-            lease = self.client.get_workflow_handle_for(WorkspaceLeaseWorkflow.run, lease_id, run_id=run_id)
-            try:
-                while (await lease.query(WorkspaceLeaseWorkflow.info))["stage"] in {"claiming", "restoring"}:
-                    await asyncio.sleep(0.5)
-                # Stable Update IDs make a lost response safe to retry within this lease.
-                for name, text in files.items():
-                    await lease.execute_update(WorkspaceLeaseWorkflow.write_file, args=[name, text], id=name)
-            finally:
-                try:
-                    await lease.signal(WorkspaceLeaseWorkflow.finish)
-                except RPCError as err:
-                    if err.status != RPCStatusCode.NOT_FOUND:
-                        raise
-            saved = await lease.result()
-            if not saved.snapshot_id or saved.files_saved < len(files):
-                raise ApplicationError("The workspace closed before both research files were saved.")
-            return saved.snapshot_id
-
-    def _saved_snapshot(self, workspace: str, files: dict[str, str]) -> str | None:
-        snapshot = self.store.latest_snapshot(workspace)
-        if snapshot:
-            folder = self.store.snapshot_dir(workspace, snapshot)
-            if all((folder / name).is_file() and (folder / name).read_text() == text for name, text in files.items()):
-                return snapshot
-        return None
+        return await save_research_files(self.store, self.client, settings, workspace, files)
 
     @activity.defn
     async def return_research(self, request: dict, text: str) -> None:
@@ -148,3 +114,44 @@ class AssistantResearchActivities:
         except ValueError as err:
             # A retry cannot repair invalid input.
             raise ApplicationError(str(err), non_retryable=True) from err
+
+
+async def save_research_files(
+    store: AppStore, client: Client, settings: Settings, workspace: str, files: dict[str, str]
+) -> str:
+    """Use one lease for an immutable bundle. On retry, recognize the completed snapshot."""
+    from ..app import ensure_pool, open_workspace
+    from ..workflows.workspace import WorkspaceLeaseWorkflow, lease_workflow_id
+
+    def saved_snapshot() -> str | None:
+        snapshot = store.latest_snapshot(workspace)
+        if snapshot:
+            folder = store.snapshot_dir(workspace, snapshot)
+            if all((folder / name).is_file() and (folder / name).read_text() == text for name, text in files.items()):
+                return snapshot
+        return None
+
+    async with heartbeating(lambda: workspace):
+        if saved := await asyncio.to_thread(saved_snapshot):
+            return saved
+        await ensure_pool(client, settings)
+        await open_workspace(client, settings, workspace, idle_timeout=timedelta(minutes=2))
+        lease_id = lease_workflow_id(workspace)
+        run_id = (await client.get_workflow_handle(lease_id).describe()).run_id
+        lease = client.get_workflow_handle_for(WorkspaceLeaseWorkflow.run, lease_id, run_id=run_id)
+        try:
+            while (await lease.query(WorkspaceLeaseWorkflow.info))["stage"] in {"claiming", "restoring"}:
+                await asyncio.sleep(0.5)
+            # Stable Update IDs make a lost response safe to retry within this lease.
+            for name, text in files.items():
+                await lease.execute_update(WorkspaceLeaseWorkflow.write_file, args=[name, text], id=name)
+        finally:
+            try:
+                await lease.signal(WorkspaceLeaseWorkflow.finish)
+            except RPCError as err:
+                if err.status != RPCStatusCode.NOT_FOUND:
+                    raise
+        saved = await lease.result()
+        if not saved.snapshot_id or saved.files_saved < len(files):
+            raise ApplicationError("The workspace closed before all research files were saved.")
+        return saved.snapshot_id

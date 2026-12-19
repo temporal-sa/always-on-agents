@@ -1,5 +1,5 @@
 /* The conversation and background work have independent scroll positions. */
-.at-home {
+.at-home, .at-accounts {
   --bg: #fffefa;
   --surface: #fffefa;
   --surface-2: #f4f4ed;
@@ -41,6 +41,10 @@
 .home-profile .home-wide { max-width: 14ch; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .home-avatar { border-radius: 50%; width: 29px; height: 29px; background: #f7e7d8; color: #884821; font-weight: 650; }
 .home .home-plain { color: #465f56; padding: 8px; }
+.home .home-accounts {
+  display: inline-flex; align-items: center; gap: 7px; border-radius: 9px; font-size: 13px; font-weight: 540;
+}
+.home .home-accounts:hover { background: #ecefe7; text-decoration: none; }
 .home .home-plain:hover, .home .home-profile:hover, .home .home-secondary:hover, .home-choices a:hover { background: #ecefe7; }
 .home .home-primary, .home .home-send { background: var(--accent); color: white; }
 .home .home-secondary { border: 1px solid #cfd8cf; background: var(--bg); }
@@ -203,7 +207,7 @@
   .home-dialog label input, .home-dialog label textarea, .home-dialog select { font-size: 16px; }
 }
 @media (max-width: 580px) {
-  .home-brand-extra, .home-model-button svg { display: none; }
+  .home-brand-extra, .home-model-button svg, .home-accounts svg { display: none; }
   .home .home-header .home-plain { padding: 8px 5px; }
   .home-welcome img { width: 139px; }
   .home-welcome h1 { font-size: 33px; letter-spacing: -1px; }
@@ -230,8 +234,12 @@
   .home-model-default { display: grid; grid-template-columns: auto 1fr; gap: 2px 7px; }
   .home-model-default .home-model-name { grid-column: 1 / -1; margin: 0; text-align: left; }
 }
-@media (max-width: 380px) {
+@media (max-width: 475px) {
   .home-brand > span:last-child { display: none; }
+}
+@media (max-width: 375px) {
+  .home-header { padding: 0 8px; }
+  .home-header .home-controls { gap: 2px; }
 }
 @media (max-width: 365px) {
   .home .home-header .home-plain svg { width: 15px; }

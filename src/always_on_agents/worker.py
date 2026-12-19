@@ -24,6 +24,8 @@ from .activities.assistant_research import AssistantResearchActivities
 from .activities.memory import MemoryActivities
 from .activities.portfolio import PortfolioActivities
 from .activities.research import ResearchActivities
+from .activities.sa import SAActivities
+from .activities.sa_research import SAResearchActivities
 from .activities.workspace import WorkspaceActivities
 from .agent.personal import RunTurn, model_turn
 from .config import Settings, load_dotenv
@@ -34,10 +36,14 @@ from .workflows.assistant_research import AssistantResearchWorkflow
 from .workflows.briefing import BriefingTurnWorkflow, ResearchWorkflow
 from .workflows.memory import MemoryConsolidationWorkflow
 from .workflows.portfolio import PortfolioCheckWorkflow, PortfolioDeliveryWorkflow, PortfolioSummaryWorkflow
+from .workflows.sa import WorkloadWorkflow
+from .workflows.sa_research import SAResearchWorkflow
 from .workflows.session import SessionWorkflow
 from .workflows.workspace import WorkspaceLeaseWorkflow, WorkspacePoolWorkflow
 
 WORKFLOWS = [
+    WorkloadWorkflow,
+    SAResearchWorkflow,
     AssistantWorkflow,
     AssistantResearchWorkflow,
     BriefingTurnWorkflow,
@@ -78,7 +84,12 @@ def build_workers(
     portfolio = PortfolioActivities(store, model)
     personal = AssistantActivities(store, run_turn or model_turn(model))
     helper = AssistantResearchActivities(store, model, client, settings)
+    accounts = SAActivities(store, client, model)
     activities = [
+        accounts.answer,
+        accounts.draft_follow_up,
+        accounts.deliver,
+        *SAResearchActivities(store, client, settings).registered(),
         *personal.registered(),
         helper.collect_evidence,
         helper.synthesize_research,

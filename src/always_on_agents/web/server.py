@@ -60,6 +60,7 @@ from ..workflows.memory import PUBLICATION_FAILED, MemoryConsolidationWorkflow, 
 from ..workflows.session import MESSAGE_BYTES
 from ..workflows.workspace import WorkspaceLeaseWorkflow, WorkspacePoolWorkflow, lease_workflow_id
 from .personal import register_personal_routes
+from .sa import register_sa_routes
 
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_ID_LENGTH = 48
@@ -201,6 +202,7 @@ def create_app(client: Client | None = None, settings: Settings | None = None) -
         return JSONResponse({"detail": cause}, status_code=409)
 
     register_personal_routes(api, tc, settings, store, _check_id)
+    register_sa_routes(api, tc, settings, store)
 
     # -- config ------------------------------------------------------------------
 

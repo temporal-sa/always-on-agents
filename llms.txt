@@ -19,6 +19,12 @@ Each entry below names one durable-execution pattern, the Temporal API that impl
 - [Slack setup](docs/slack.md) describes owner DMs and optional read-only channel monitoring.
 - [Reference examples](docs/reference.md) describe the separate Session lab, portfolio, briefing, memory and workspace examples.
 
+## Solutions Architect handoff
+
+- [Walkthrough and adapter guide](docs/solutions-architect.md) follows a signed customer across a coverage change. [Intake](src/always_on_agents/sa/client.py) sends normalized evidence via Signal-With-Start.
+- [WorkloadWorkflow](src/always_on_agents/workflows/sa.py) owns the deadlines and reviews. [Workload](src/always_on_agents/sa/state.py) decides what is due. [Activities](src/always_on_agents/activities/sa.py) recheck access and authority before model calls or local delivery.
+- [Retry comparison](docs/sa-comparison.md) measures three recovery boundaries. [SAResearchWorkflow](src/always_on_agents/workflows/sa_research.py) runs the trusted example in the background and returns a recoverable evidence package.
+
 ## Scheduling
 
 - [scheduling.py: set_portfolio_schedules](src/always_on_agents/scheduling.py): Independent hourly-check and local-time morning-report Schedules. Both use SKIP overlap, with five-minute and six-hour catch-up windows respectively. Chat tools can set, inspect, or cancel both.
